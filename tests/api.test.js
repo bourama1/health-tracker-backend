@@ -1,7 +1,7 @@
 const request = require('supertest');
 const path = require('path');
 
-// Mock cloudinary and multer-storage-cloudinary
+// Mock cloudinary
 jest.mock('cloudinary', () => ({
   v2: {
     config: jest.fn(),
@@ -9,10 +9,6 @@ jest.mock('cloudinary', () => ({
       upload: jest.fn(),
     },
   },
-}));
-
-jest.mock('multer-storage-cloudinary', () => ({
-  CloudinaryStorage: jest.fn().mockImplementation(() => ({})),
 }));
 
 // Mock multer to bypass stream processing and manually populate req.files
