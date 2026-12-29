@@ -8,6 +8,13 @@ const TOKEN_PATH =
 const EXERCISES_URL =
   'https://connect.garmin.com/web-data/exercises/Exercises.json';
 
+// With GARMIN_PROXY_URL, requests go out through api/garmin-proxy.js of the web app
+const garminUrl = (path, params) => {
+  const full = params ? `${path}?${new URLSearchParams(params)}` : path;
+  const proxy = process.env.GARMIN_PROXY_URL;
+  return proxy ? `${proxy}?path=${encodeURIComponent(full)}` : BASE_URL + full;
+};
+
 // Garmin limits requests per address, and Render's addresses are shared with
 // other customers, so a refusal is often over after a short wait.
 const retryWaits = [1000, 3000, 8000, 15000];
@@ -40,7 +47,7 @@ const createClient = (apiKey) => {
   const getToken = async () => {
     if (token) return token;
     const { data } = await withRetry(() =>
-      axios.post(BASE_URL + TOKEN_PATH, null, {
+      axios.post(garminUrl(TOKEN_PATH), null, {
         headers: { Authorization: `ApiKey ${apiKey}` },
         timeout: 30000,
       })
@@ -51,10 +58,14 @@ const createClient = (apiKey) => {
     return token;
   };
 
-  const get = async (path, options = {}) => {
+  const get = async (path, { params, ...options } = {}) => {
     const headers = { Authorization: `Bearer ${await getToken()}` };
     const { data } = await withRetry(() =>
-      axios.get(BASE_URL + path, { ...options, headers, timeout: 60000 })
+      axios.get(garminUrl(path, params), {
+        ...options,
+        headers,
+        timeout: 60000,
+      })
     );
     return data;
   };

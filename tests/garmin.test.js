@@ -218,6 +218,30 @@ test('waits and tries again when Garmin limits requests', async () => {
   }
 });
 
+test('sends every request through the proxy when there is one', async () => {
+  axios.get.mockClear(); // forget what earlier tests sent
+  const works = axios.get.getMockImplementation();
+  axios.get.mockImplementation((url, options) => {
+    const sent = new URL(url);
+    return url.startsWith('https://web.app/')
+      ? works(sent.searchParams.get('path'), options)
+      : works(url, options);
+  });
+  process.env.GARMIN_PROXY_URL = 'https://web.app/api/garmin-proxy';
+  try {
+    expect((await sync()).body.failed).toEqual([]);
+  } finally {
+    delete process.env.GARMIN_PROXY_URL;
+  }
+  const urls = [...axios.post.mock.calls, ...axios.get.mock.calls].map(
+    ([url]) => url
+  );
+  expect(urls.filter((u) => u.includes('personal.connectapi'))).toEqual([]);
+  expect(decodeURIComponent(urls.join())).toMatch(
+    /dailysummaries\?startDate=\d{4}-\d\d-\d\d&endDate=/
+  );
+});
+
 test('sources can be turned off one by one', async () => {
   const change = async (body) =>
     (await api.patch('/api/user/settings').send(body)).body;
