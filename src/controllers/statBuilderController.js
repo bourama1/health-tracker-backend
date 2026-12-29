@@ -14,13 +14,13 @@ const toDateStr = (d) => d.toISOString().split('T')[0];
 // Monday-Sunday week containing the given YYYY-MM-DD date string,
 // matching the week grid shown in the frontend.
 const getWeekRange = (dateStr) => {
-  const d = new Date(`${dateStr}T00:00:00`);
-  const day = d.getDay();
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  const day = d.getUTCDay();
+  const diff = d.getUTCDate() - day + (day === 0 ? -6 : 1);
   const monday = new Date(d);
-  monday.setDate(diff);
+  monday.setUTCDate(diff);
   const sunday = new Date(monday);
-  sunday.setDate(monday.getDate() + 6);
+  sunday.setUTCDate(monday.getUTCDate() + 6);
   return { from: toDateStr(monday), to: toDateStr(sunday) };
 };
 
@@ -38,8 +38,8 @@ const computeStreakData = (logs, todayStr) => {
   const dates = Object.keys(byDate).sort();
   if (dates.length === 0) return { current_streak: 0, longest_streak: 0 };
 
-  const cursor = new Date(`${dates[0]}T00:00:00`);
-  const end = new Date(`${todayStr}T00:00:00`);
+  const cursor = new Date(`${dates[0]}T00:00:00Z`);
+  const end = new Date(`${todayStr}T00:00:00Z`);
 
   let streak = 0;
   let longest = 0;
@@ -57,7 +57,7 @@ const computeStreakData = (logs, todayStr) => {
     } else {
       streak = 0;
     }
-    cursor.setDate(cursor.getDate() + 1);
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
 
   return { current_streak: streak, longest_streak: longest };
@@ -79,12 +79,12 @@ const getUserOrCreate = (req, res, callback) => {
     return res.status(401).json({ error: 'Not authenticated' });
   const userId = req.session.user.id;
   db.run(
-    `INSERT OR IGNORE INTO stat_builder_profile (user_id) VALUES (?)`,
+    `INSERT INTO stat_builder_profile (user_id) VALUES (?) ON CONFLICT DO NOTHING`,
     [userId],
     (err) => {
       if (err) return res.status(400).json({ error: err.message });
       db.run(
-        `INSERT OR IGNORE INTO stat_builder_stats (user_id, stat_name, value) VALUES (?, 'strength', 1), (?, 'dexterity', 1), (?, 'constitution', 1), (?, 'intelligence', 1), (?, 'wisdom', 1), (?, 'charisma', 1)`,
+        `INSERT INTO stat_builder_stats (user_id, stat_name, value) VALUES (?, 'strength', 1), (?, 'dexterity', 1), (?, 'constitution', 1), (?, 'intelligence', 1), (?, 'wisdom', 1), (?, 'charisma', 1) ON CONFLICT DO NOTHING`,
         [userId, userId, userId, userId, userId, userId],
         (err) => {
           if (err) return res.status(400).json({ error: err.message });
@@ -94,6 +94,8 @@ const getUserOrCreate = (req, res, callback) => {
     }
   );
 };
+
+Object.assign(exports, { STATS, xpForLevel, getUserOrCreate });
 
 exports.getData = (req, res) => {
   getUserOrCreate(req, res, (userId) => {
@@ -141,7 +143,12 @@ exports.getData = (req, res) => {
                           logsBySkill[l.skill_id].push(l);
                         });
 
-                        const todayStr = toDateStr(new Date());
+                        // The user's own date; the server clock may be a day off
+                        const todayStr = /^\d{4}-\d{2}-\d{2}$/.test(
+                          req.query.today
+                        )
+                          ? req.query.today
+                          : toDateStr(new Date());
                         const { from: weekFrom, to: weekTo } =
                           getWeekRange(todayStr);
 
@@ -419,73 +426,6 @@ exports.getLogs = (req, res) => {
   });
 };
 
-exports.calculateWeek = (req, res) => {
-  if (!req.session.user)
-    return res.status(401).json({ error: 'Not authenticated' });
-  const { from, to } = req.body;
-  if (!from || !to)
-    return res.status(400).json({ error: 'from and to dates required' });
-
-  db.all(
-    `SELECT sl.skill_id, ss.stat_name, ss.difficulty, COUNT(*) as completions FROM stat_builder_logs sl JOIN stat_builder_skills ss ON sl.skill_id = ss.id WHERE sl.user_id = ? AND sl.date >= ? AND sl.date <= ? AND sl.completed = 1 GROUP BY sl.skill_id`,
-    [req.session.user.id, from, to],
-    (err, rows) => {
-      if (err) return res.status(400).json({ error: err.message });
-
-      const statXp = {};
-      STATS.forEach((s) => (statXp[s] = 0));
-      let totalWeekXp = 0;
-
-      rows.forEach((row) => {
-        const xp = row.completions * row.difficulty;
-        statXp[row.stat_name] = (statXp[row.stat_name] || 0) + xp;
-        totalWeekXp += xp;
-      });
-
-      db.serialize(() => {
-        STATS.forEach((stat) => {
-          const xp = statXp[stat] || 0;
-          db.run(
-            `UPDATE stat_builder_stats SET value = value + ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND stat_name = ?`,
-            [xp, req.session.user.id, stat]
-          );
-        });
-
-        db.run(
-          `UPDATE stat_builder_profile SET total_xp = total_xp + ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-          [totalWeekXp, req.session.user.id]
-        );
-
-        db.get(
-          `SELECT * FROM stat_builder_profile WHERE user_id = ?`,
-          [req.session.user.id],
-          (err, profile) => {
-            if (err) return res.status(400).json({ error: err.message });
-            let leveledUp = false;
-            let newLevel = profile.level;
-            while (profile.total_xp >= xpForLevel(newLevel + 1)) {
-              newLevel++;
-            }
-            if (newLevel > profile.level) {
-              db.run(
-                `UPDATE stat_builder_profile SET level = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-                [newLevel, req.session.user.id]
-              );
-              leveledUp = true;
-            }
-            res.json({
-              statXp,
-              totalWeekXp,
-              leveledUp,
-              newTotalXp: profile.total_xp,
-            });
-          }
-        );
-      });
-    }
-  );
-};
-
 exports.setUnlock = (req, res) => {
   if (!req.session.user)
     return res.status(401).json({ error: 'Not authenticated' });
@@ -596,19 +536,6 @@ exports.toggleFreeze = (req, res) => {
           );
         }
       );
-    }
-  );
-};
-
-exports.resetWeek = (req, res) => {
-  if (!req.session.user)
-    return res.status(401).json({ error: 'Not authenticated' });
-  db.run(
-    `DELETE FROM stat_builder_logs WHERE user_id = ?`,
-    [req.session.user.id],
-    function (err) {
-      if (err) return res.status(400).json({ error: err.message });
-      res.json({ message: 'Week reset, logs cleared' });
     }
   );
 };

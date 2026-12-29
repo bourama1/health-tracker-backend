@@ -65,28 +65,25 @@ const seedExercises = async (exitOnComplete = false) => {
       () => {}
     );
 
-    await dbRun('BEGIN');
-
-    for (const ex of exercises) {
-      await dbRun(INSERT_SQL, [
-        ex.id,
-        ex.name,
-        ex.category,
-        ex.equipment,
-        (ex.primaryMuscles || []).join(', '),
-        (ex.secondaryMuscles || []).join(', '),
-        ex.force || null,
-        ex.level || null,
-        ex.mechanic || null,
-        ex.instructions ? JSON.stringify(ex.instructions) : null,
-      ]);
-    }
-
-    await dbRun('COMMIT');
+    await db.transaction(async (tx) => {
+      for (const ex of exercises) {
+        await tx.run(INSERT_SQL, [
+          ex.id,
+          ex.name,
+          ex.category,
+          ex.equipment,
+          (ex.primaryMuscles || []).join(', '),
+          (ex.secondaryMuscles || []).join(', '),
+          ex.force || null,
+          ex.level || null,
+          ex.mechanic || null,
+          ex.instructions ? JSON.stringify(ex.instructions) : null,
+        ]);
+      }
+    });
     console.log('Successfully seeded exercises with full data!');
     if (exitOnComplete) process.exit(0);
   } catch (error) {
-    await dbRun('ROLLBACK').catch(() => {});
     console.error('Error seeding exercises:', error);
     if (exitOnComplete) process.exit(1);
     throw error;
@@ -94,7 +91,7 @@ const seedExercises = async (exitOnComplete = false) => {
 };
 
 if (require.main === module) {
-  seedExercises(true);
+  db.ready.then(() => seedExercises(true));
 }
 
 module.exports = seedExercises;

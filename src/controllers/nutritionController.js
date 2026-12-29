@@ -70,6 +70,8 @@ const recalcDiary = (userId, date) => {
   });
 };
 
+exports.recalcDiary = recalcDiary;
+
 const toMfpItems = (meals) =>
   meals.map((m) => ({
     type: 'diary_meal',

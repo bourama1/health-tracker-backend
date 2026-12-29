@@ -1,37 +1,10 @@
 const db = require('../config/db');
 
-const STATS = [
-  'strength',
-  'dexterity',
-  'constitution',
-  'intelligence',
-  'wisdom',
-  'charisma',
-];
-
-const xpForLevel = (lvl) => {
-  if (lvl <= 1) return 0;
-  let total = 0,
-    inc = 150;
-  for (let i = 2; i <= lvl; i++) {
-    total += inc;
-    inc = Math.floor(inc * 1.4);
-  }
-  return total;
-};
-
-const fetchTaskRewards = (taskId) => {
-  return new Promise((resolve, reject) => {
-    db.all(
-      `SELECT * FROM todo_task_rewards WHERE task_id = ?`,
-      [taskId],
-      (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows || []);
-      }
-    );
-  });
-};
+const {
+  STATS,
+  xpForLevel,
+  getUserOrCreate,
+} = require('./statBuilderController');
 
 const fetchAllTaskRewards = (userId) => {
   return new Promise((resolve, reject) => {
@@ -261,185 +234,84 @@ exports.deleteTask = (req, res) => {
   );
 };
 
-exports.completeTask = (req, res) => {
-  if (!req.session.user)
-    return res.status(401).json({ error: 'Not authenticated' });
-  const userId = req.session.user.id;
-  const { id } = req.params;
+// Marks a task done (or not done) and adds (or takes back) its XP and stats.
+const setCompleted = (req, res, done) =>
+  // Creates the XP profile for users who never opened the Stat Builder
+  getUserOrCreate(req, res, async (userId) => {
+    const { id } = req.params;
+    const sign = done ? 1 : -1;
+    try {
+      const { status = 200, ...body } = await db.transaction(async (tx) => {
+        const task = await tx.get(
+          `SELECT * FROM todo_tasks WHERE id = ? AND user_id = ?`,
+          [id, userId]
+        );
+        if (!task) return { status: 404, error: 'Task not found' };
 
-  db.get(
-    `SELECT * FROM todo_tasks WHERE id = ? AND user_id = ?`,
-    [id, userId],
-    (err, task) => {
-      if (err) return res.status(400).json({ error: err.message });
-      if (!task) return res.status(404).json({ error: 'Task not found' });
-      if (task.completed === 1)
-        return res.status(400).json({ error: 'Task already completed' });
-
-      db.run(
-        `UPDATE todo_tasks SET completed = 1, completed_date = date('now') WHERE id = ?`,
-        [id],
-        (err) => {
-          if (err) return res.status(400).json({ error: err.message });
-
-          fetchTaskRewards(id)
-            .then((rewards) => {
-              const applyRewards = (idx) => {
-                if (idx >= rewards.length) {
-                  const xpGain = task.xp_reward || 5;
-                  db.run(
-                    `UPDATE stat_builder_profile SET total_xp = total_xp + ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-                    [xpGain, userId],
-                    (err) => {
-                      if (err)
-                        return res.status(400).json({ error: err.message });
-
-                      db.get(
-                        `SELECT * FROM stat_builder_profile WHERE user_id = ?`,
-                        [userId],
-                        (err, profile) => {
-                          if (err)
-                            return res.status(400).json({ error: err.message });
-                          let leveledUp = false;
-                          let newLevel = profile.level;
-                          while (profile.total_xp >= xpForLevel(newLevel + 1)) {
-                            newLevel++;
-                          }
-                          if (newLevel > profile.level) {
-                            db.run(
-                              `UPDATE stat_builder_profile SET level = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-                              [newLevel, userId]
-                            );
-                            leveledUp = true;
-                          }
-
-                          db.all(
-                            `SELECT * FROM stat_builder_stats WHERE user_id = ?`,
-                            [userId],
-                            (err, stats) => {
-                              if (err)
-                                return res
-                                  .status(400)
-                                  .json({ error: err.message });
-                              res.json({
-                                task: {
-                                  ...task,
-                                  completed: 1,
-                                  completed_date: new Date()
-                                    .toISOString()
-                                    .split('T')[0],
-                                },
-                                stats,
-                                profile,
-                                leveledUp,
-                                xpGained: xpGain,
-                                message: 'Task completed!',
-                              });
-                            }
-                          );
-                        }
-                      );
-                    }
-                  );
-                  return;
-                }
-
-                const reward = rewards[idx];
-                db.run(
-                  `UPDATE stat_builder_stats SET value = value + ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND stat_name = ?`,
-                  [reward.bonus, userId, reward.stat_name],
-                  () => applyRewards(idx + 1)
-                );
-              };
-
-              applyRewards(0);
-            })
-            .catch((e) => res.status(500).json({ error: e.message }));
+        const completed = done ? 1 : 0;
+        const completed_date = done
+          ? new Date().toISOString().split('T')[0]
+          : null;
+        // Matches no row when a second tap got here first
+        const { changes } = await tx.run(
+          `UPDATE todo_tasks SET completed = ?, completed_date = ? WHERE id = ? AND completed != ?`,
+          [completed, completed_date, id, completed]
+        );
+        if (!changes) {
+          return {
+            status: 400,
+            error: done ? 'Task already completed' : 'Task not yet completed',
+          };
         }
-      );
-    }
-  );
-};
 
-exports.uncompleteTask = (req, res) => {
-  if (!req.session.user)
-    return res.status(401).json({ error: 'Not authenticated' });
-  const userId = req.session.user.id;
-  const { id } = req.params;
-
-  db.get(
-    `SELECT * FROM todo_tasks WHERE id = ? AND user_id = ?`,
-    [id, userId],
-    (err, task) => {
-      if (err) return res.status(400).json({ error: err.message });
-      if (!task) return res.status(404).json({ error: 'Task not found' });
-      if (task.completed === 0)
-        return res.status(400).json({ error: 'Task not yet completed' });
-
-      db.run(
-        `UPDATE todo_tasks SET completed = 0, completed_date = NULL WHERE id = ?`,
-        [id],
-        (err) => {
-          if (err) return res.status(400).json({ error: err.message });
-
-          fetchTaskRewards(id)
-            .then((rewards) => {
-              const undoRewards = (idx) => {
-                if (idx >= rewards.length) {
-                  const xpLoss = task.xp_reward || 5;
-                  db.run(
-                    `UPDATE stat_builder_profile SET total_xp = MAX(0, total_xp - ?), updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-                    [xpLoss, userId],
-                    (err) => {
-                      if (err)
-                        return res.status(400).json({ error: err.message });
-
-                      db.all(
-                        `SELECT * FROM stat_builder_stats WHERE user_id = ?`,
-                        [userId],
-                        (err, stats) => {
-                          if (err)
-                            return res.status(400).json({ error: err.message });
-                          db.get(
-                            `SELECT * FROM stat_builder_profile WHERE user_id = ?`,
-                            [userId],
-                            (err, profile) => {
-                              if (err)
-                                return res
-                                  .status(400)
-                                  .json({ error: err.message });
-                              res.json({
-                                task: {
-                                  ...task,
-                                  completed: 0,
-                                  completed_date: null,
-                                },
-                                stats,
-                                profile,
-                                message: 'Completion undone',
-                              });
-                            }
-                          );
-                        }
-                      );
-                    }
-                  );
-                  return;
-                }
-
-                const reward = rewards[idx];
-                db.run(
-                  `UPDATE stat_builder_stats SET value = MAX(1, value - ?), updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND stat_name = ?`,
-                  [reward.bonus, userId, reward.stat_name],
-                  () => undoRewards(idx + 1)
-                );
-              };
-
-              undoRewards(0);
-            })
-            .catch((e) => res.status(500).json({ error: e.message }));
+        const rewards = await tx.all(
+          `SELECT * FROM todo_task_rewards WHERE task_id = ?`,
+          [id]
+        );
+        for (const { bonus, stat_name } of rewards) {
+          await tx.run(
+            `UPDATE stat_builder_stats SET value = MAX(1, value + ?), updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND stat_name = ?`,
+            [sign * bonus, userId, stat_name]
+          );
         }
-      );
+
+        const xp = task.xp_reward || 5;
+        await tx.run(
+          `UPDATE stat_builder_profile SET total_xp = MAX(0, total_xp + ?), updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
+          [sign * xp, userId]
+        );
+        const profile = await tx.get(
+          `SELECT * FROM stat_builder_profile WHERE user_id = ?`,
+          [userId]
+        );
+        let leveledUp = false;
+        while (done && profile.total_xp >= xpForLevel(profile.level + 1)) {
+          profile.level++;
+          leveledUp = true;
+        }
+        if (leveledUp) {
+          await tx.run(
+            `UPDATE stat_builder_profile SET level = ? WHERE user_id = ?`,
+            [profile.level, userId]
+          );
+        }
+
+        return {
+          task: { ...task, completed, completed_date },
+          stats: await tx.all(
+            `SELECT * FROM stat_builder_stats WHERE user_id = ?`,
+            [userId]
+          ),
+          profile,
+          ...(done && { leveledUp, xpGained: xp }),
+          message: done ? 'Task completed!' : 'Completion undone',
+        };
+      });
+      res.status(status).json(body);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
-  );
-};
+  });
+
+exports.completeTask = (req, res) => setCompleted(req, res, true);
+exports.uncompleteTask = (req, res) => setCompleted(req, res, false);

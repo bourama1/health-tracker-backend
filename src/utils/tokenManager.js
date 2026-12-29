@@ -1,4 +1,4 @@
-const { oauth2Client } = require('../config/googleConfig');
+const { google } = require('googleapis');
 const db = require('../config/db');
 
 /**
@@ -84,8 +84,6 @@ const getValidClient = async (userId) => {
 
   return client;
 };
-
-const { google } = require('googleapis');
 
 module.exports = {
   saveUserTokens,

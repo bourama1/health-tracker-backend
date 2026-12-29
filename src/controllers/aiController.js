@@ -94,7 +94,9 @@ const sortAscByDate = (arr) =>
 
 // Average of a key across an array (already sorted or unsorted — order doesn't matter for avg)
 const avg = (arr, key) => {
-  const vals = arr.filter((d) => d?.[key] != null).map((d) => Number(d[key]));
+  const vals = arr
+    .filter((d) => d?.[key] != null && d[key] !== '')
+    .map((d) => Number(d[key]));
   return vals.length
     ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1))
     : null;
@@ -110,7 +112,7 @@ const namedDelta = (
   positiveLabel = 'increased',
   negativeLabel = 'decreased'
 ) => {
-  const withVal = arr.filter((d) => d?.[key] != null);
+  const withVal = arr.filter((d) => d?.[key] != null && d[key] !== '');
   if (withVal.length < 2) return null;
   const earliest = Number(withVal[0][key]);
   const latest = Number(withVal[withVal.length - 1][key]);
@@ -294,10 +296,12 @@ const callProvider = async (provider, apiKey, systemPrompt, messages) => {
     const response = await axios.post(
       'https://api.groq.com/openai/v1/chat/completions',
       {
-        model: 'llama-3.3-70b-versatile',
+        model: 'openai/gpt-oss-120b',
         messages: [{ role: 'system', content: systemPrompt }, ...messages],
         temperature: 0.6,
-        max_tokens: 1200,
+        // The limit includes the model's hidden reasoning
+        reasoning_effort: 'low',
+        max_completion_tokens: 4000,
       },
       { headers: { Authorization: `Bearer ${apiKey}` } }
     );
@@ -309,11 +313,15 @@ const callProvider = async (provider, apiKey, systemPrompt, messages) => {
       parts: [{ text: m.content }],
     }));
     const response = await axios.post(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${apiKey}`,
       {
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents,
-        generationConfig: { temperature: 0.6, maxOutputTokens: 1200 },
+        // The limit includes the model's hidden reasoning
+        generationConfig: {
+          thinkingConfig: { thinkingLevel: 'low' },
+          maxOutputTokens: 4000,
+        },
       }
     );
     return response.data.candidates[0].content.parts[0].text;

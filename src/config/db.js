@@ -23,89 +23,79 @@ if (!isProduction) {
 const getDatabase = () => {
   if (isProduction) {
     console.error('[DB] Initializing PostgreSQL connection pool...');
-    const { Pool } = require('pg');
+    const { Pool, types } = require('pg');
     const pool = new Pool({
       connectionString: process.env.DATABASE_URL,
       ssl: { rejectUnauthorized: false },
     });
-    console.error('[DB] Connected to PostgreSQL database');
+    // Hosts like Neon drop idle connections. Without a listener that would crash
+    // the server; the pool replaces the connection by itself.
+    pool.on('error', (err) =>
+      console.error('[DB] Idle connection lost:', err.message)
+    );
 
-    // Replace ? with $1, $2, ... for PostgreSQL
+    // COUNT(*) comes back as a string by default
+    types.setTypeParser(types.builtins.INT8, Number);
+
     const toPgSql = (sql) => {
       let i = 1;
-      return sql.replace(/\?/g, () => `$${i++}`);
+      return sql
+        .replace(/\?/g, () => `$${i++}`)
+        .replace(/ LIKE /g, ' ILIKE ') // SQLite ignores case
+        .replace(/\bMAX\((\d+), /g, 'GREATEST($1, ');
+    };
+
+    const makeApi = (client) => {
+      const query = (sql, params, callback, pick) => {
+        if (typeof params === 'function') {
+          callback = params;
+          params = [];
+        }
+        const promise = client.query(toPgSql(sql), params || []).then(pick);
+        if (callback) {
+          promise.then(
+            (result) => callback.call(result, null, result),
+            (err) => callback(err)
+          );
+        }
+        return promise;
+      };
+      return {
+        run: (sql, params, callback) =>
+          query(
+            /^\s*INSERT/i.test(sql) && !/RETURNING/i.test(sql)
+              ? `${sql} RETURNING *`
+              : sql,
+            params,
+            callback,
+            (res) => ({
+              lastID: res.rows[0]?.id ?? null,
+              changes: res.rowCount,
+            })
+          ),
+        all: (sql, params, callback) =>
+          query(sql, params, callback, (res) => res.rows),
+        get: (sql, params, callback) =>
+          query(sql, params, callback, (res) => res.rows[0] ?? null),
+      };
     };
 
     return {
-      // run() returns a Promise AND fires callback if provided
-      run: function (sql, params, callback) {
-        if (typeof params === 'function') {
-          callback = params;
-          params = [];
+      ...makeApi(pool),
+      serialize: (callback) => callback(),
+      transaction: async (work) => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const result = await work(makeApi(client));
+          await client.query('COMMIT');
+          return result;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
         }
-        const pgSql = toPgSql(sql);
-        const promise = pool.query(pgSql, params || []);
-        promise
-          .then((res) => {
-            if (callback)
-              callback.call(
-                { lastID: res.rows[0]?.id ?? null, changes: res.rowCount },
-                null
-              );
-          })
-          .catch((err) => {
-            if (callback) callback(err);
-          });
-        return promise; // ← CRITICAL FIX: controllers call .then() on this
-      },
-
-      // all() returns a Promise of rows AND fires callback if provided
-      all: function (sql, params, callback) {
-        if (typeof params === 'function') {
-          callback = params;
-          params = [];
-        }
-        const pgSql = toPgSql(sql);
-        const promise = pool.query(pgSql, params || []).then((res) => res.rows);
-        promise
-          .then((rows) => {
-            if (callback) callback(null, rows);
-          })
-          .catch((err) => {
-            if (callback) callback(err);
-          });
-        return promise;
-      },
-
-      // get() returns a Promise of single row AND fires callback if provided
-      get: function (sql, params, callback) {
-        if (typeof params === 'function') {
-          callback = params;
-          params = [];
-        }
-        const pgSql = toPgSql(sql);
-        const promise = pool
-          .query(pgSql, params || [])
-          .then((res) => res.rows[0] ?? null);
-        promise
-          .then((row) => {
-            if (callback) callback(null, row);
-          })
-          .catch((err) => {
-            if (callback) callback(err);
-          });
-        return promise;
-      },
-
-      serialize: function (callback) {
-        callback(); // No-op in PostgreSQL
-      },
-
-      prepare: function (sql) {
-        return {
-          run: (...params) => pool.query(toPgSql(sql), params),
-          finalize: () => {},
-        };
       },
     };
   } else {
@@ -129,6 +119,50 @@ const getDatabase = () => {
         }
       });
 
+      // One statement at a time, in the order they were issued
+      db.serialize();
+      db.run('PRAGMA foreign_keys = ON');
+
+      // All requests share this connection, so everything else waits while a
+      // transaction runs. Otherwise it would join, and roll back with, that
+      // transaction.
+      let activeTransaction = null;
+      const whenIdle = async (fn) => {
+        while (activeTransaction) await activeTransaction;
+        fn();
+      };
+
+      const tx = Object.fromEntries(
+        ['run', 'all', 'get'].map((method) => [
+          method,
+          (sql, params = []) =>
+            new Promise((resolve, reject) => {
+              db[method](sql, params, function (err, result) {
+                if (err) reject(err);
+                else resolve(method === 'run' ? this : result);
+              });
+            }),
+        ])
+      );
+
+      const transaction = async (work) => {
+        while (activeTransaction) await activeTransaction;
+        let finish;
+        activeTransaction = new Promise((resolve) => (finish = resolve));
+        try {
+          await tx.run('BEGIN');
+          const result = await work(tx);
+          await tx.run('COMMIT');
+          return result;
+        } catch (err) {
+          await tx.run('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          activeTransaction = null;
+          finish();
+        }
+      };
+
       // Wrap SQLite to support both promises and callbacks to match PG implementation
       const wrapper = {
         run: (sql, params = [], callback) => {
@@ -137,20 +171,22 @@ const getDatabase = () => {
             params = [];
           }
           const promise = new Promise((resolve, reject) => {
-            db.run(sql, params, function (err) {
-              if (err) {
-                if (callback) {
-                  callback(err);
-                  resolve(); // Resolve anyway if callback handled it to avoid unhandled rejection
+            whenIdle(() =>
+              db.run(sql, params, function (err) {
+                if (err) {
+                  if (callback) {
+                    callback(err);
+                    resolve(); // Resolve anyway if callback handled it to avoid unhandled rejection
+                  } else {
+                    reject(err);
+                  }
                 } else {
-                  reject(err);
+                  const result = { lastID: this.lastID, changes: this.changes };
+                  if (callback) callback.call(this, null);
+                  resolve(result);
                 }
-              } else {
-                const result = { lastID: this.lastID, changes: this.changes };
-                if (callback) callback.call(this, null);
-                resolve(result);
-              }
-            });
+              })
+            );
           });
           return promise;
         },
@@ -160,19 +196,21 @@ const getDatabase = () => {
             params = [];
           }
           const promise = new Promise((resolve, reject) => {
-            db.all(sql, params, (err, rows) => {
-              if (err) {
-                if (callback) {
-                  callback(err);
-                  resolve();
+            whenIdle(() =>
+              db.all(sql, params, (err, rows) => {
+                if (err) {
+                  if (callback) {
+                    callback(err);
+                    resolve();
+                  } else {
+                    reject(err);
+                  }
                 } else {
-                  reject(err);
+                  if (callback) callback(null, rows);
+                  resolve(rows);
                 }
-              } else {
-                if (callback) callback(null, rows);
-                resolve(rows);
-              }
-            });
+              })
+            );
           });
           return promise;
         },
@@ -182,23 +220,26 @@ const getDatabase = () => {
             params = [];
           }
           const promise = new Promise((resolve, reject) => {
-            db.get(sql, params, (err, row) => {
-              if (err) {
-                if (callback) {
-                  callback(err);
-                  resolve();
+            whenIdle(() =>
+              db.get(sql, params, (err, row) => {
+                if (err) {
+                  if (callback) {
+                    callback(err);
+                    resolve();
+                  } else {
+                    reject(err);
+                  }
                 } else {
-                  reject(err);
+                  if (callback) callback(null, row);
+                  resolve(row);
                 }
-              } else {
-                if (callback) callback(null, row);
-                resolve(row);
-              }
-            });
+              })
+            );
           });
           return promise;
         },
-        serialize: (callback) => db.serialize(callback),
+        serialize: (callback) => callback(),
+        transaction,
         close: (callback) => db.close(callback),
         on: (event, callback) => db.on(event, callback),
       };
@@ -235,9 +276,14 @@ const translateSql = (sql) => {
     );
 };
 
+// PostgreSQL uses a pool, so the setup statements must wait for each other.
+let setup = Promise.resolve();
+
 const safeRun = (sql, params = []) => {
   const finalSql = translateSql(sql);
-  return db.run(finalSql, params).catch((err) => {
+  const run = () => db.run(finalSql, params);
+  const result = isProduction ? setup.then(run) : run();
+  setup = result.catch((err) => {
     if (
       err &&
       !err.message.includes('already exists') &&
@@ -247,6 +293,7 @@ const safeRun = (sql, params = []) => {
       console.error(`[DB] safeRun error for SQL: ${finalSql}`, err.message);
     }
   });
+  return setup;
 };
 
 // Table initialization
@@ -284,12 +331,12 @@ db.serialize(() => {
       date TEXT,
       bedtime TEXT,
       wake_time TEXT,
-      rhr INTEGER,
-      deep_sleep_minutes INTEGER,
-      rem_sleep_minutes INTEGER,
-      restorative_sleep_percentage INTEGER,
-      movements INTEGER,
-      tosses_and_turns INTEGER,
+      rhr REAL,
+      deep_sleep_minutes REAL,
+      rem_sleep_minutes REAL,
+      restorative_sleep_percentage REAL,
+      movements REAL,
+      tosses_and_turns REAL,
       UNIQUE(user_id, date)
     )`);
 
@@ -297,9 +344,9 @@ db.serialize(() => {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id TEXT,
       date TEXT,
-      steps INTEGER,
-      active_minutes INTEGER,
-      movement_index INTEGER,
+      steps REAL,
+      active_minutes REAL,
+      movement_index REAL,
       UNIQUE(user_id, date)
     )`);
 
@@ -388,15 +435,15 @@ db.serialize(() => {
   addCol('photos', 'side_google_id', 'TEXT');
   addCol('photos', 'back_google_id', 'TEXT');
   addCol('sleep', 'wake_time', 'TEXT');
-  addCol('sleep', 'awake_minutes', 'INTEGER');
-  addCol('sleep', 'light_minutes', 'INTEGER');
+  addCol('sleep', 'awake_minutes', 'REAL');
+  addCol('sleep', 'light_minutes', 'REAL');
   addCol('sleep', 'hrv', 'REAL');
   addCol('sleep', 'sleep_score', 'REAL');
   addCol('sleep', 'temp_dev', 'REAL');
-  addCol('sleep', 'recovery_index', 'INTEGER');
-  addCol('sleep', 'restorative_sleep_percentage', 'INTEGER');
-  addCol('sleep', 'movements', 'INTEGER');
-  addCol('sleep', 'tosses_and_turns', 'INTEGER');
+  addCol('sleep', 'recovery_index', 'REAL');
+  addCol('sleep', 'restorative_sleep_percentage', 'REAL');
+  addCol('sleep', 'movements', 'REAL');
+  addCol('sleep', 'tosses_and_turns', 'REAL');
 
   // Ensure unique indexes exist for ON CONFLICT to work in PostgreSQL
   safeRun(`DROP INDEX IF EXISTS idx_sleep_date`);
@@ -414,14 +461,6 @@ db.serialize(() => {
   );
   safeRun(
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_nutrition_diaries_user_date ON nutrition_diaries(user_id, date)`
-  );
-
-  safeRun(
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stat_builder_stats_user_stat ON stat_builder_stats(user_id, stat_name)`
-  );
-
-  safeRun(
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stat_builder_logs_skill_date ON stat_builder_logs(skill_id, date)`
   );
 
   safeRun(`CREATE TABLE IF NOT EXISTS exercises (
@@ -504,8 +543,6 @@ db.serialize(() => {
 
   addCol('nutrition_meals', 'mfp_entry_id', 'TEXT');
 
-  addCol('users', 'mfp_username', 'TEXT');
-
   safeRun(`CREATE TABLE IF NOT EXISTS workout_session_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id INTEGER,
@@ -563,7 +600,11 @@ db.serialize(() => {
       UNIQUE(skill_id, date)
     )`);
 
-  addCol('stat_builder_skills', 'updated_at', 'DATETIME');
+  addCol(
+    'stat_builder_skills',
+    'updated_at',
+    isProduction ? 'TIMESTAMP' : 'DATETIME'
+  );
   addCol('stat_builder_logs', 'frozen', 'INTEGER DEFAULT 0');
 
   safeRun(`CREATE TABLE IF NOT EXISTS stat_builder_unlocks (
@@ -618,10 +659,49 @@ db.serialize(() => {
       picture TEXT,
       access_token TEXT,
       refresh_token TEXT,
-      expiry_date INTEGER,
+      expiry_date REAL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
+
+  safeRun(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stat_builder_stats_user_stat ON stat_builder_stats(user_id, stat_name)`
+  );
+
+  safeRun(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stat_builder_logs_skill_date ON stat_builder_logs(skill_id, date)`
+  );
+
+  addCol('users', 'mfp_username', 'TEXT');
+  if (isProduction) {
+    // Millisecond timestamps do not fit in a PostgreSQL INTEGER
+    safeRun(`ALTER TABLE users ALTER COLUMN expiry_date TYPE REAL`);
+  }
+
+  // Custom exercises made before ownership existed go to the only user, if
+  // there is exactly one. Otherwise they stay read-only.
+  addCol('exercises', 'user_id', 'TEXT');
+  safeRun(`UPDATE exercises SET user_id = (SELECT MIN(id) FROM users)
+    WHERE id LIKE 'custom-%' AND user_id IS NULL
+      AND (SELECT COUNT(*) FROM users) = 1`);
+
+  // Rows left behind while SQLite foreign keys were off. Workouts are kept,
+  // under the name of the deleted day.
+  const orphanDays = `SELECT id FROM workout_days
+    WHERE plan_id NOT IN (SELECT id FROM workout_plans)`;
+  safeRun(`UPDATE workout_sessions
+    SET name = COALESCE(name, (SELECT d.name FROM workout_days d WHERE d.id = day_id)),
+        day_id = NULL
+    WHERE day_id IN (${orphanDays})`);
+  safeRun(`DELETE FROM workout_day_exercises
+    WHERE day_id IN (${orphanDays})
+      OR day_id NOT IN (SELECT id FROM workout_days)`);
+  safeRun(`DELETE FROM workout_days WHERE id IN (${orphanDays})`);
+  safeRun(
+    `DELETE FROM todo_task_rewards WHERE task_id NOT IN (SELECT id FROM todo_tasks)`
+  );
 });
+
+db.ready = setup;
 
 module.exports = db;

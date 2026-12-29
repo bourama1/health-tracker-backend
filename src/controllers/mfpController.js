@@ -1,5 +1,6 @@
 const https = require('https');
 const db = require('../config/db');
+const { recalcDiary } = require('./nutritionController');
 
 const MFP_API_BASE = 'api.myfitnesspal.com';
 
@@ -40,76 +41,6 @@ const mfpGet = (path) =>
         reject(e);
       });
   });
-
-const recalcDiary = (userId, date) => {
-  const query = `
-    SELECT
-      COALESCE(SUM(energy_value), 0) as calories,
-      COALESCE(SUM(protein), 0) as protein,
-      COALESCE(SUM(carbohydrates), 0) as carbohydrates,
-      COALESCE(SUM(fat), 0) as fat,
-      COALESCE(SUM(fiber), 0) as fiber,
-      COALESCE(SUM(sugar), 0) as sugar,
-      COALESCE(SUM(saturated_fat), 0) as saturated_fat,
-      COALESCE(SUM(cholesterol), 0) as cholesterol,
-      COALESCE(SUM(sodium), 0) as sodium,
-      COALESCE(SUM(potassium), 0) as potassium,
-      COALESCE(SUM(vitamin_a), 0) as vitamin_a,
-      COALESCE(SUM(vitamin_c), 0) as vitamin_c,
-      COALESCE(SUM(calcium), 0) as calcium,
-      COALESCE(SUM(iron), 0) as iron
-    FROM nutrition_meals WHERE user_id = ? AND date = ?
-  `;
-  return new Promise((resolve, reject) => {
-    db.get(query, [userId, date], (err, row) => {
-      if (err) return reject(err);
-      const upsert = `
-        INSERT INTO nutrition_diaries (user_id, date, calories, protein, carbohydrates, fat, fiber, sugar, saturated_fat, cholesterol, sodium, potassium, vitamin_a, vitamin_c, calcium, iron)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id, date) DO UPDATE SET
-          calories = excluded.calories,
-          protein = excluded.protein,
-          carbohydrates = excluded.carbohydrates,
-          fat = excluded.fat,
-          fiber = excluded.fiber,
-          sugar = excluded.sugar,
-          saturated_fat = excluded.saturated_fat,
-          cholesterol = excluded.cholesterol,
-          sodium = excluded.sodium,
-          potassium = excluded.potassium,
-          vitamin_a = excluded.vitamin_a,
-          vitamin_c = excluded.vitamin_c,
-          calcium = excluded.calcium,
-          iron = excluded.iron
-      `;
-      db.run(
-        upsert,
-        [
-          userId,
-          date,
-          row.calories,
-          row.protein,
-          row.carbohydrates,
-          row.fat,
-          row.fiber,
-          row.sugar,
-          row.saturated_fat,
-          row.cholesterol,
-          row.sodium,
-          row.potassium,
-          row.vitamin_a,
-          row.vitamin_c,
-          row.calcium,
-          row.iron,
-        ],
-        (err2) => {
-          if (err2) return reject(err2);
-          resolve(row);
-        }
-      );
-    });
-  });
-};
 
 // POST /api/nutrition/mfp/import
 exports.importDiary = async (req, res) => {

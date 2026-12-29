@@ -18,8 +18,8 @@ describe('Workout API', () => {
 
   beforeEach((done) => {
     db.serialize(() => {
-      db.run('DELETE FROM workout_plans');
-      db.run('DELETE FROM workout_sessions', done);
+      db.run('DELETE FROM workout_sessions');
+      db.run('DELETE FROM workout_plans', done);
     });
   });
 
