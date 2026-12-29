@@ -116,8 +116,18 @@ const answers = {
   }),
 };
 
+const USER = 'test-user-id'; // the user every test request is logged in as
+const connect = (garmin_key) =>
+  api.patch('/api/user/settings').send({ garmin_key });
+const storedKey = async () =>
+  (await db.get('SELECT garmin_key FROM users WHERE id = ?', [USER]))
+    .garmin_key;
+
 beforeAll(async () => {
   await db.ready;
+  await db.run(
+    "INSERT INTO users (id, email) VALUES ('test-user-id', 'a@b.c')"
+  );
   fitFile = await makeFit();
   await db.run(`INSERT INTO exercises (id, name) VALUES
     ('bench', 'Barbell Bench Press - Medium Grip'),
@@ -125,9 +135,7 @@ beforeAll(async () => {
     ('plank', 'Plank')`);
 });
 
-beforeEach(() => {
-  process.env.GARMIN_API_KEY = 'key';
-  process.env.GARMIN_USER_EMAIL = 'Test@Example.com';
+beforeEach(async () => {
   activities = [];
   axios.post.mockResolvedValue({ data: { access_token: 'token' } });
   axios.get.mockImplementation(async (url) => {
@@ -137,22 +145,67 @@ beforeEach(() => {
     );
     return { data: answer() };
   });
+  await connect('my-key');
+  axios.post.mockClear();
 });
 
 afterAll(() => new Promise((resolve) => db.close(resolve)));
 
-test('only the owner of the watch can sync', async () => {
-  process.env.GARMIN_USER_EMAIL = 'someone@else.com';
-  expect((await sync()).status).toBe(403);
-  delete process.env.GARMIN_USER_EMAIL;
-  expect((await sync()).status).toBe(403);
+test('each user syncs with their own key, which stays secret', async () => {
+  const settings = (await api.get('/api/user/settings')).body;
+  expect(settings).toEqual({
+    mfp_username: '',
+    google_fit: true,
+    garmin: true,
+  });
+  expect(await storedKey()).not.toContain('my-key');
+
+  expect((await sync()).status).toBe(200);
+  expect(axios.post.mock.calls[0][2].headers.Authorization).toBe(
+    'ApiKey my-key'
+  );
+
+  // Someone else's stored key is useless in this account
+  const { seal } = require('../src/utils/secretBox');
+  await db.run('UPDATE users SET garmin_key = ? WHERE id = ?', [
+    seal('other-key', 'other-user'),
+    USER,
+  ]);
+  const res = await sync();
+  expect(res.status).toBe(400);
+  expect(res.body.error).toMatch(/Connect Garmin again/);
 });
 
-test('a refused key is explained', async () => {
+test('a refused key is explained and does not replace the good one', async () => {
+  const before = await storedKey();
   axios.post.mockRejectedValue({ message: 'x', response: { status: 401 } });
+  const saved = await connect('wrong-key');
+  expect(saved.status).toBe(400);
+  expect(saved.body.error).toMatch(/refused the API key/);
+  expect(await storedKey()).toBe(before);
+
   const res = await sync();
   expect(res.status).toBe(502);
   expect(res.body.error).toMatch(/refused the API key/);
+});
+
+test('sources can be turned off one by one', async () => {
+  const change = async (body) =>
+    (await api.patch('/api/user/settings').send(body)).body;
+  await change({ mfp_username: ' eater ' });
+  expect(await change({ google_fit: false })).toEqual({
+    mfp_username: 'eater',
+    google_fit: false,
+    garmin: true,
+  });
+  expect(await change({ garmin_key: '', mfp_username: '' })).toEqual({
+    mfp_username: '',
+    google_fit: false,
+    garmin: false,
+  });
+  const res = await sync();
+  expect(res.status).toBe(400);
+  expect(res.body.error).toMatch(/Connect Garmin first/);
 });
 
 test('daily data fills sleep, activity and measurements', async () => {

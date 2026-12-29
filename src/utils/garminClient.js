@@ -8,37 +8,40 @@ const TOKEN_PATH =
 const EXERCISES_URL =
   'https://connect.garmin.com/web-data/exercises/Exercises.json';
 
-let token = null;
+/** Reads the Garmin data of the person who made this API key. */
+const createClient = (apiKey) => {
+  let token = null;
 
-const getToken = async () => {
-  if (token && Date.now() < token.expires) return token.value;
-  const { data } = await axios.post(BASE_URL + TOKEN_PATH, null, {
-    headers: { Authorization: `ApiKey ${process.env.GARMIN_API_KEY.trim()}` },
-    timeout: 30000,
-  });
-  const value =
-    typeof data === 'string' ? data.trim() : data.access_token || data.token;
-  if (!value) throw new Error('Garmin sent no access token');
-  // Garmin tokens live 24 hours
-  token = { value, expires: Date.now() + 23 * 3600 * 1000 };
-  return value;
-};
+  // Garmin tokens live 24 hours, longer than any sync
+  const getToken = async () => {
+    if (token) return token;
+    const { data } = await axios.post(BASE_URL + TOKEN_PATH, null, {
+      headers: { Authorization: `ApiKey ${apiKey}` },
+      timeout: 30000,
+    });
+    token =
+      typeof data === 'string' ? data.trim() : data.access_token || data.token;
+    if (!token) throw new Error('Garmin sent no access token');
+    return token;
+  };
 
-const get = async (path, options = {}, retried = false) => {
-  const value = await getToken();
-  try {
+  const get = async (path, options = {}) => {
     const { data } = await axios.get(BASE_URL + path, {
       ...options,
-      headers: { Authorization: `Bearer ${value}` },
+      headers: { Authorization: `Bearer ${await getToken()}` },
       timeout: 60000,
     });
     return data;
-  } catch (err) {
-    if (err.response?.status !== 401 || retried) throw err;
-    token = null;
-    return get(path, options, true);
-  }
+  };
+
+  return { getToken, get };
 };
+
+/** What the user can do when Garmin gives no token. */
+const tokenProblem = (err) =>
+  [401, 403].includes(err.response?.status)
+    ? 'Garmin refused the API key. Create a new one in Garmin Connect.'
+    : 'Garmin does not answer. Try again later.';
 
 // Which muscles each Garmin exercise trains (public file, no key needed)
 const getExerciseCatalogue = async () => {
@@ -46,4 +49,4 @@ const getExerciseCatalogue = async () => {
   return data.categories;
 };
 
-module.exports = { getToken, get, getExerciseCatalogue };
+module.exports = { createClient, tokenProblem, getExerciseCatalogue };

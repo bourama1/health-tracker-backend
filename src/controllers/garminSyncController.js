@@ -1,5 +1,10 @@
 const db = require('../config/db');
-const garmin = require('../utils/garminClient');
+const {
+  createClient,
+  tokenProblem,
+  getExerciseCatalogue,
+} = require('../utils/garminClient');
+const { open } = require('../utils/secretBox');
 const { readSets } = require('../utils/garminFit');
 const { saveLogs } = require('./workoutController');
 
@@ -36,7 +41,7 @@ const upsert = (table, userId, date, values) => {
 
 // ─── Daily health data ───────────────────────────────────────────────────────
 
-const syncSummaries = async (userId, from, to) => {
+const syncSummaries = async (garmin, userId, from, to) => {
   const { data } = await garmin.get('/usersummary-service/v2/dailysummaries', {
     params: { startDate: from, endDate: to },
   });
@@ -63,7 +68,7 @@ const syncSummaries = async (userId, from, to) => {
   return data;
 };
 
-const syncSleep = async (userId, from, to, summaries) => {
+const syncSleep = async (garmin, userId, from, to, summaries) => {
   const [nights, hrv] = await Promise.all([
     garmin.get('/sleep-service/sleep/dailySleepSummariesByDate', {
       params: { startDate: from, endDate: to },
@@ -100,7 +105,7 @@ const syncSleep = async (userId, from, to, summaries) => {
   }
 };
 
-const syncBody = async (userId, from, to) => {
+const syncBody = async (garmin, userId, from, to) => {
   const [weights, vo2] = await Promise.all([
     garmin.get(`/weight-service/weight/range/${from}/${to}`),
     garmin.get(`/metrics-service/metrics/maxmet/daily/${from}/${to}`),
@@ -226,7 +231,7 @@ const findPlanDay = (logs, planRows) => {
   return best && best[1] * 2 >= done.size ? Number(best[0]) : null;
 };
 
-const importActivity = async (userId, activity, getCatalogue) => {
+const importActivity = async (garmin, userId, activity, getCatalogue) => {
   const id = String(activity.activityId);
   const date = activity.startTimeLocal.slice(0, 10);
   const notes = describe(activity);
@@ -313,7 +318,7 @@ const importActivity = async (userId, activity, getCatalogue) => {
   });
 };
 
-const syncWorkouts = async (userId, from, to) => {
+const syncWorkouts = async (garmin, userId, from, to) => {
   const activities = [];
   for (let start = 0; ; start += PAGE) {
     const page = await garmin.get(
@@ -331,7 +336,7 @@ const syncWorkouts = async (userId, from, to) => {
   const known = new Set(rows.map((r) => r.garmin_activity_id));
   let catalogue;
   const getCatalogue = () =>
-    (catalogue ||= garmin.getExerciseCatalogue().catch((err) => {
+    (catalogue ||= getExerciseCatalogue().catch((err) => {
       console.error('[GarminSync] No exercise catalogue:', err.message);
       return {};
     }));
@@ -343,7 +348,7 @@ const syncWorkouts = async (userId, from, to) => {
   for (const activity of activities) {
     if (known.has(String(activity.activityId))) continue;
     try {
-      await importActivity(userId, activity, getCatalogue);
+      await importActivity(garmin, userId, activity, getCatalogue);
       added++;
     } catch (err) {
       // Too many requests: the next sync continues from here
@@ -360,7 +365,7 @@ const syncWorkouts = async (userId, from, to) => {
 
 // ─── Endpoint ────────────────────────────────────────────────────────────────
 
-const runSync = async (userId, days, today) => {
+const runSync = async (garmin, userId, days, today) => {
   const failed = new Set();
   const attempt = async (part, work) => {
     try {
@@ -378,52 +383,64 @@ const runSync = async (userId, days, today) => {
     const to = last < today ? last : today;
     const summaries =
       (await attempt('daily activity', () =>
-        syncSummaries(userId, from, to)
+        syncSummaries(garmin, userId, from, to)
       )) || [];
-    await attempt('sleep', () => syncSleep(userId, from, to, summaries));
-    await attempt('weight and VO2 max', () => syncBody(userId, from, to));
+    await attempt('sleep', () =>
+      syncSleep(garmin, userId, from, to, summaries)
+    );
+    await attempt('weight and VO2 max', () =>
+      syncBody(garmin, userId, from, to)
+    );
   }
   const workouts = await attempt('workouts', () =>
-    syncWorkouts(userId, start, today)
+    syncWorkouts(garmin, userId, start, today)
   );
   if (workouts?.failed) failed.add(`${workouts.failed} workout(s)`);
   return { workouts: workouts?.added || 0, failed: [...failed] };
 };
 
-// One sync at a time, so two open tabs cannot import the same workout twice
-let queue = Promise.resolve();
+// One sync at a time per user, so two open tabs cannot import a workout twice
+const running = new Map();
 
 exports.syncGarmin = async (req, res) => {
   if (!req.session?.user) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
-  const { id, email } = req.session.user;
-  const owner = process.env.GARMIN_USER_EMAIL?.trim().toLowerCase();
-
-  // The key belongs to one person, so only that account may import the data
-  if (!process.env.GARMIN_API_KEY || !owner || owner !== email?.toLowerCase()) {
-    return res
-      .status(403)
-      .json({ error: 'Garmin sync is not enabled for this account' });
-  }
-
+  const { id } = req.session.user;
   const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 120);
-  try {
-    await garmin.getToken();
-  } catch (err) {
-    console.error('[GarminSync] Token:', err.message);
-    const refused = [401, 403].includes(err.response?.status);
-    return res.status(502).json({
-      error: refused
-        ? 'Garmin refused the API key. Create a new one in Garmin Connect.'
-        : 'Garmin does not answer. Try again later.',
-    });
-  }
 
-  const run = queue.then(() => runSync(id, days, todayIn(req.query.tz)));
-  queue = run.catch(() => {});
   try {
-    const result = await run;
+    const user = await db.get('SELECT garmin_key FROM users WHERE id = ?', [
+      id,
+    ]);
+    if (!user?.garmin_key) {
+      return res
+        .status(400)
+        .json({ error: 'Connect Garmin first, on the Connections page' });
+    }
+
+    let garmin;
+    try {
+      garmin = createClient(open(user.garmin_key, id));
+    } catch {
+      return res.status(400).json({
+        error: 'Connect Garmin again: the saved key cannot be read anymore',
+      });
+    }
+    try {
+      await garmin.getToken();
+    } catch (err) {
+      console.error('[GarminSync] Token:', err.message);
+      return res.status(502).json({ error: tokenProblem(err) });
+    }
+
+    const run = (running.get(id) || Promise.resolve())
+      .catch(() => {})
+      .then(() => runSync(garmin, id, days, todayIn(req.query.tz)));
+    running.set(id, run);
+    const result = await run.finally(() => {
+      if (running.get(id) === run) running.delete(id);
+    });
     res.json({
       ...result,
       message:
