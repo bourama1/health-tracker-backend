@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const userToday = require('../utils/userToday');
 
 const {
   STATS,
@@ -249,9 +250,7 @@ const setCompleted = (req, res, done) =>
         if (!task) return { status: 404, error: 'Task not found' };
 
         const completed = done ? 1 : 0;
-        const completed_date = done
-          ? new Date().toISOString().split('T')[0]
-          : null;
+        const completed_date = done ? userToday(req) : null;
         // Matches no row when a second tap got here first
         const { changes } = await tx.run(
           `UPDATE todo_tasks SET completed = ?, completed_date = ? WHERE id = ? AND completed != ?`,

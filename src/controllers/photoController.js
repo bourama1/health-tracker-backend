@@ -1,7 +1,7 @@
 const db = require('../config/db');
 const cloudinary = require('cloudinary').v2;
 const multer = require('multer');
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
+const cloudinaryStorage = require('../utils/cloudinaryStorage');
 
 // Configure Cloudinary
 cloudinary.config({
@@ -11,13 +11,10 @@ cloudinary.config({
 });
 
 // Configure Multer Storage for Cloudinary
-const storage = new CloudinaryStorage({
-  cloudinary: cloudinary,
-  params: {
-    folder: 'health-tracker-photos',
-    allowed_formats: ['jpg', 'png', 'jpeg'],
-    transformation: [{ width: 1000, height: 1000, crop: 'limit' }],
-  },
+const storage = cloudinaryStorage(cloudinary, {
+  folder: 'health-tracker-photos',
+  allowed_formats: ['jpg', 'png', 'jpeg'],
+  transformation: [{ width: 1000, height: 1000, crop: 'limit' }],
 });
 
 const upload = multer({

@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const userToday = require('../utils/userToday');
 
 const STATS = [
   'strength',
@@ -143,12 +144,7 @@ exports.getData = (req, res) => {
                           logsBySkill[l.skill_id].push(l);
                         });
 
-                        // The user's own date; the server clock may be a day off
-                        const todayStr = /^\d{4}-\d{2}-\d{2}$/.test(
-                          req.query.today
-                        )
-                          ? req.query.today
-                          : toDateStr(new Date());
+                        const todayStr = userToday(req);
                         const { from: weekFrom, to: weekTo } =
                           getWeekRange(todayStr);
 

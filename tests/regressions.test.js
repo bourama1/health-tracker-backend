@@ -29,6 +29,14 @@ test('a quest works without a Stat Builder profile and pays out once', async () 
   expect(undo.body.stats.find((s) => s.stat_name === 'strength').value).toBe(1);
 });
 
+test("a quest is marked done on the user's own date", async () => {
+  const { id } = (await api.post('/api/todo/tasks').send(quest)).body;
+  const done = await api.post(
+    `/api/todo/tasks/${id}/complete?today=2026-03-05`
+  );
+  expect(done.body.task.completed_date).toBe('2026-03-05');
+});
+
 test('workouts saved at the same moment are all kept', async () => {
   const save = () =>
     api.post('/api/workouts/sessions').send({
