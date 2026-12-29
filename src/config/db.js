@@ -691,6 +691,7 @@ db.serialize(() => {
   addCol('users', 'mfp_username', 'TEXT');
   addCol('users', 'google_fit', 'INTEGER DEFAULT 1');
   addCol('users', 'google_fit_food', 'INTEGER DEFAULT 0');
+  addCol('users', 'nutrition_profile', 'TEXT'); // JSON, see utils/nutritionProfile
   addCol('users', 'garmin_key', 'TEXT'); // encrypted, see utils/secretBox
   if (isProduction) {
     // Millisecond timestamps do not fit in a PostgreSQL INTEGER

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../config/db');
+const { parseProfile } = require('../utils/nutritionProfile');
 const { seal } = require('../utils/secretBox');
 const { createClient, tokenProblem } = require('../utils/garminClient');
 
@@ -13,7 +14,7 @@ router.use((req, res, next) =>
 // The Garmin key itself never leaves the server
 const getSettings = async (userId) => {
   const row = await db.get(
-    'SELECT mfp_username, google_fit, google_fit_food, garmin_key FROM users WHERE id = ?',
+    'SELECT mfp_username, google_fit, google_fit_food, garmin_key, nutrition_profile FROM users WHERE id = ?',
     [userId]
   );
   return {
@@ -21,6 +22,7 @@ const getSettings = async (userId) => {
     google_fit: !!row?.google_fit,
     google_fit_food: !!row?.google_fit_food,
     garmin: !!row?.garmin_key,
+    nutrition_profile: JSON.parse(row?.nutrition_profile || 'null'),
   };
 };
 
@@ -35,8 +37,13 @@ router.get('/settings', async (req, res) => {
 // Changes only what is sent. An empty garmin_key or mfp_username disconnects.
 router.patch('/settings', async (req, res) => {
   const userId = req.session.user.id;
-  const { mfp_username, google_fit, google_fit_food, garmin_key } =
-    req.body || {};
+  const {
+    mfp_username,
+    google_fit,
+    google_fit_food,
+    garmin_key,
+    nutrition_profile,
+  } = req.body || {};
   const changes = {};
 
   if (typeof mfp_username === 'string') {
@@ -45,6 +52,12 @@ router.patch('/settings', async (req, res) => {
   if (typeof google_fit === 'boolean') changes.google_fit = google_fit ? 1 : 0;
   if (typeof google_fit_food === 'boolean') {
     changes.google_fit_food = google_fit_food ? 1 : 0;
+  }
+  if (nutrition_profile === null) changes.nutrition_profile = null;
+  else if (nutrition_profile !== undefined) {
+    const { profile, error } = parseProfile(nutrition_profile);
+    if (error) return res.status(400).json({ error });
+    changes.nutrition_profile = JSON.stringify(profile);
   }
   if (typeof garmin_key === 'string') {
     const key = garmin_key.trim();
