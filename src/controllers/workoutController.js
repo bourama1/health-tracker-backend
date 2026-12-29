@@ -765,6 +765,58 @@ exports.getLastTrainedMuscles = async (req, res) => {
 
 // ─── Sessions ────────────────────────────────────────────────────────────────
 
+/** Marks each set that beat all earlier ones of its exercise, in date order. */
+const updateRecords = async (tx, userId, exerciseIds) => {
+  for (const exerciseId of new Set(exerciseIds)) {
+    const sets = await tx.all(
+      `SELECT wsl.id, wsl.weight, wsl.is_pr
+       FROM workout_session_logs wsl
+       JOIN workout_sessions ws ON wsl.session_id = ws.id
+       WHERE wsl.exercise_id = ? AND ws.user_id = ?
+       ORDER BY ws.date, ws.id, wsl.set_number`,
+      [exerciseId, userId]
+    );
+    let best = 0;
+    for (const set of sets) {
+      const isPR = set.weight > best ? 1 : 0;
+      if (isPR) best = set.weight;
+      if (isPR !== set.is_pr) {
+        await tx.run('UPDATE workout_session_logs SET is_pr = ? WHERE id = ?', [
+          isPR,
+          set.id,
+        ]);
+      }
+    }
+  }
+};
+
+const saveLogs = async (tx, userId, sessionId, logs) => {
+  for (const log of logs) {
+    await tx.run(
+      `INSERT INTO workout_session_logs
+        (session_id, exercise_id, set_number, weight, reps, rpe, notes, duration_seconds, tempo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId,
+        log.exercise_id,
+        log.set_number,
+        log.weight ?? null,
+        log.reps ?? null,
+        log.rpe ?? null,
+        log.notes ?? null,
+        log.duration_seconds ?? null,
+        log.tempo ?? null,
+      ]
+    );
+  }
+  await updateRecords(
+    tx,
+    userId,
+    logs.map((log) => log.exercise_id)
+  );
+};
+exports.saveLogs = saveLogs;
+
 exports.saveSession = async (req, res) => {
   if (!req.session.user) {
     return res.status(401).json({ error: 'Not authenticated' });
@@ -779,42 +831,56 @@ exports.saveSession = async (req, res) => {
         [req.session.user.id, day_id || null, date, name || null, notes || null]
       );
 
-      if (logs && logs.length > 0) {
-        for (const log of logs) {
-          // Scope PR check to user
-          const prCheck = await tx.all(
-            `SELECT MAX(wsl.weight) as max_weight
-           FROM workout_session_logs wsl
-           JOIN workout_sessions ws ON wsl.session_id = ws.id
-           WHERE wsl.exercise_id = ? AND ws.user_id = ?`,
-            [log.exercise_id, req.session.user.id]
-          );
-          const prevMax = prCheck[0]?.max_weight ?? 0;
-          const isPR = log.weight != null && log.weight > prevMax ? 1 : 0;
-
-          await tx.run(
-            `INSERT INTO workout_session_logs
-            (session_id, exercise_id, set_number, weight, reps, rpe, notes, duration_seconds, is_pr, tempo)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              sessionId,
-              log.exercise_id,
-              log.set_number,
-              log.weight ?? null,
-              log.reps ?? null,
-              log.rpe ?? null,
-              log.notes ?? null,
-              log.duration_seconds ?? null,
-              isPR,
-              log.tempo ?? null,
-            ]
-          );
-        }
-      }
+      await saveLogs(tx, req.session.user.id, sessionId, logs || []);
 
       return sessionId;
     });
     res.json({ id: sessionId, message: 'Workout session saved successfully' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+exports.updateSession = async (req, res) => {
+  if (!req.session.user) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  const userId = req.session.user.id;
+  const { id } = req.params;
+  const { date, name, notes, logs } = req.body;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+    return res.status(400).json({ error: 'date must be like 2026-12-31' });
+  }
+  // Without this check, a request that forgot the sets would delete them all
+  if (!Array.isArray(logs)) {
+    return res.status(400).json({ error: 'logs are required' });
+  }
+
+  try {
+    const found = await db.transaction(async (tx) => {
+      const { changes } = await tx.run(
+        'UPDATE workout_sessions SET date = ?, name = ?, notes = ? WHERE id = ? AND user_id = ?',
+        [date, name || null, notes || null, id, userId]
+      );
+      if (!changes) return false;
+
+      const old = await tx.all(
+        'SELECT DISTINCT exercise_id FROM workout_session_logs WHERE session_id = ?',
+        [id]
+      );
+      await tx.run('DELETE FROM workout_session_logs WHERE session_id = ?', [
+        id,
+      ]);
+      await saveLogs(tx, userId, id, logs);
+      await updateRecords(
+        tx,
+        userId,
+        old.map((log) => log.exercise_id)
+      );
+      return true;
+    });
+    if (!found) return res.status(404).json({ error: 'Workout not found' });
+    res.json({ message: 'Workout updated' });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -956,10 +1022,11 @@ exports.getLastPerformance = async (req, res) => {
          FROM workout_session_logs
          WHERE exercise_id = ?
          AND session_id = (
-           SELECT MAX(ws.id)
+           SELECT ws.id
            FROM workout_sessions ws
            JOIN workout_session_logs wsl ON ws.id = wsl.session_id
            WHERE wsl.exercise_id = ? AND ws.user_id = ?
+           ORDER BY ws.date DESC, ws.id DESC LIMIT 1
          )
          ORDER BY set_number ASC`,
         [id, id, req.session.user.id]
@@ -1021,10 +1088,11 @@ exports.getExerciseSuggestion = async (req, res) => {
       FROM workout_session_logs
       WHERE exercise_id = ?
       AND session_id = (
-        SELECT MAX(ws.id)
+        SELECT ws.id
         FROM workout_sessions ws
         JOIN workout_session_logs wsl ON ws.id = wsl.session_id
         WHERE wsl.exercise_id = ? AND ws.user_id = ?
+        ORDER BY ws.date DESC, ws.id DESC LIMIT 1
       )
       ORDER BY set_number ASC
     `,
