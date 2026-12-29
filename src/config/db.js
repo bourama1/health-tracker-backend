@@ -554,6 +554,10 @@ db.serialize(() => {
   );
 
   addCol('nutrition_meals', 'mfp_entry_id', 'TEXT');
+  addCol('nutrition_meals', 'fit_meal_id', 'TEXT');
+  safeRun(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_nutrition_meals_fit ON nutrition_meals(user_id, fit_meal_id)`
+  );
 
   safeRun(`CREATE TABLE IF NOT EXISTS workout_session_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -686,6 +690,7 @@ db.serialize(() => {
 
   addCol('users', 'mfp_username', 'TEXT');
   addCol('users', 'google_fit', 'INTEGER DEFAULT 1');
+  addCol('users', 'google_fit_food', 'INTEGER DEFAULT 0');
   addCol('users', 'garmin_key', 'TEXT'); // encrypted, see utils/secretBox
   if (isProduction) {
     // Millisecond timestamps do not fit in a PostgreSQL INTEGER

@@ -13,12 +13,13 @@ router.use((req, res, next) =>
 // The Garmin key itself never leaves the server
 const getSettings = async (userId) => {
   const row = await db.get(
-    'SELECT mfp_username, google_fit, garmin_key FROM users WHERE id = ?',
+    'SELECT mfp_username, google_fit, google_fit_food, garmin_key FROM users WHERE id = ?',
     [userId]
   );
   return {
     mfp_username: row?.mfp_username || '',
     google_fit: !!row?.google_fit,
+    google_fit_food: !!row?.google_fit_food,
     garmin: !!row?.garmin_key,
   };
 };
@@ -34,13 +35,17 @@ router.get('/settings', async (req, res) => {
 // Changes only what is sent. An empty garmin_key or mfp_username disconnects.
 router.patch('/settings', async (req, res) => {
   const userId = req.session.user.id;
-  const { mfp_username, google_fit, garmin_key } = req.body || {};
+  const { mfp_username, google_fit, google_fit_food, garmin_key } =
+    req.body || {};
   const changes = {};
 
   if (typeof mfp_username === 'string') {
     changes.mfp_username = mfp_username.trim() || null;
   }
   if (typeof google_fit === 'boolean') changes.google_fit = google_fit ? 1 : 0;
+  if (typeof google_fit_food === 'boolean') {
+    changes.google_fit_food = google_fit_food ? 1 : 0;
+  }
   if (typeof garmin_key === 'string') {
     const key = garmin_key.trim();
     if (key && !/^[\x21-\x7e]{1,1000}$/.test(key)) {

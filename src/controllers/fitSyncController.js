@@ -1,6 +1,7 @@
 const { google } = require('googleapis');
 const db = require('../config/db');
 const { getValidClient } = require('../utils/tokenManager');
+const { recalcDiary } = require('./nutritionController');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -16,7 +17,7 @@ const msToTime = (ms, tz = 'UTC') => {
     const minute = parts.find((p) => p.type === 'minute').value;
     return `${hour}:${minute}`;
   } catch (err) {
-    console.error(`[FitSync] Time formatting error for tz ${tz}:`, err.message);
+    console.error('[FitSync] Time formatting error for tz', tz, err.message);
     // Fallback to UTC
     const d = new Date(ms);
     return d.toISOString().slice(11, 16);
@@ -36,10 +37,15 @@ const msToDate = (ms, tz = 'UTC') => {
     const day = parts.find((p) => p.type === 'day').value;
     return `${year}-${month}-${day}`;
   } catch (err) {
-    console.error(`[FitSync] Date formatting error for tz ${tz}:`, err.message);
+    console.error('[FitSync] Date formatting error for tz', tz, err.message);
     return new Date(ms).toISOString().slice(0, 10);
   }
 };
+
+const isExpired = (err) =>
+  err.message.includes('invalid authentication credentials') ||
+  err.message.includes('invalid_grant') ||
+  err.status === 401;
 
 // Google Fit sleep stages
 const STAGE_AWAKE = 1;
@@ -256,15 +262,153 @@ exports.syncGoogleFitSleep = async (req, res) => {
     });
   } catch (err) {
     console.error('[FitSync] Error:', err.message);
-    if (
-      err.message.includes('invalid authentication credentials') ||
-      err.message.includes('invalid_grant') ||
-      err.status === 401
-    ) {
+    if (isExpired(err)) {
       return res
         .status(401)
         .json({ error: 'Google session expired. Please log in again.' });
     }
     return res.status(500).json({ error: 'Sync failed', detail: err.message });
+  }
+};
+
+// ─── food ───────────────────────────────────────────────────────────────────
+
+const FOOD_STREAM =
+  'derived:com.google.nutrition:com.google.android.gms:merged';
+
+const FIT_MEALS = { 2: 'Breakfast', 3: 'Lunch', 4: 'Dinner', 5: 'Snacks' };
+// Meals that reach Fit through Health Connect keep the numbers of Health Connect
+const HEALTH_CONNECT_MEALS = {
+  1: 'Breakfast',
+  2: 'Lunch',
+  3: 'Dinner',
+  4: 'Snacks',
+};
+
+const NUTRIENTS = {
+  energy_value: 'calories',
+  protein: 'protein',
+  carbohydrates: 'carbs.total',
+  fat: 'fat.total',
+  fiber: 'dietary_fiber',
+  sugar: 'sugar',
+  saturated_fat: 'fat.saturated',
+  cholesterol: 'cholesterol',
+  sodium: 'sodium',
+  potassium: 'potassium',
+  vitamin_a: 'vitamin_a',
+  vitamin_c: 'vitamin_c',
+  calcium: 'calcium',
+  iron: 'iron',
+};
+
+const toMeal = (point, tz) => {
+  const [nutrients, type, item] = point.value || [];
+  const origin = point.originDataSourceId || '';
+  const names = origin.endsWith(':health_platform')
+    ? HEALTH_CONNECT_MEALS
+    : FIT_MEALS;
+  const app = origin.split(':')[2]?.split('.').pop() || 'Google Fit';
+  const amounts = Object.fromEntries(
+    (nutrients?.mapVal || []).map((n) => [n.key, n.value?.fpVal || 0])
+  );
+  const meal = {
+    date: msToDate(parseInt(point.startTimeNanos) / 1_000_000, tz),
+    fit_meal_id: `${point.startTimeNanos}:${type?.intVal ?? ''}:${item?.stringVal ?? ''}`,
+    meal_name: names[type?.intVal] || 'Snacks',
+    food_name: item?.stringVal || `Meal from ${app}`,
+  };
+  for (const [column, key] of Object.entries(NUTRIENTS)) {
+    meal[column] = Math.round((amounts[key] || 0) * 100) / 100;
+  }
+  return meal;
+};
+
+exports.syncGoogleFitFood = async (req, res) => {
+  if (!req.session?.user) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  const userId = req.session.user.id;
+  const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 90);
+  const tz = req.query.tz || 'UTC';
+  const endMs = Date.now();
+  const startMs = endMs - days * 24 * 60 * 60 * 1000;
+
+  try {
+    const user = await db.get(
+      'SELECT google_fit_food FROM users WHERE id = ?',
+      [userId]
+    );
+    if (!user?.google_fit_food) {
+      return res
+        .status(400)
+        .json({ error: 'Turn on Google Fit food on the Connections page' });
+    }
+
+    const auth = await getValidClient(userId);
+    const { data } = await google
+      .fitness({ version: 'v1', auth })
+      .users.dataSources.datasets.get({
+        userId: 'me',
+        dataSourceId: FOOD_STREAM,
+        datasetId: `${startMs * 1_000_000}-${endMs * 1_000_000}`,
+      });
+
+    // The first day is cut off at the current time, so it would lose meals
+    const cutOff = msToDate(startMs, tz);
+    const meals = (data.point || [])
+      .map((point) => toMeal(point, tz))
+      .filter((meal) => meal.date !== cutOff);
+    const dates = [...new Set(meals.map((meal) => meal.date))];
+    // Apps also send planned meals that were not eaten, with only zeros
+    const eaten = meals.filter((meal) =>
+      Object.keys(NUTRIENTS).some((column) => meal[column] > 0)
+    );
+
+    // Replaces the synced meals of these days, so edits and deletions follow.
+    // Meals entered by hand and days that Fit no longer has are left alone.
+    await db.transaction(async (tx) => {
+      for (const date of dates) {
+        await tx.run(
+          'DELETE FROM nutrition_meals WHERE user_id = ? AND date = ? AND fit_meal_id IS NOT NULL',
+          [userId, date]
+        );
+      }
+      for (const meal of eaten) {
+        const columns = Object.keys(meal);
+        await tx.run(
+          `INSERT INTO nutrition_meals (user_id, ${columns.join(', ')})
+           VALUES (?, ${columns.map(() => '?').join(', ')})
+           ON CONFLICT(user_id, fit_meal_id) DO NOTHING`,
+          [userId, ...Object.values(meal)]
+        );
+      }
+    });
+    for (const date of dates) await recalcDiary(userId, date);
+
+    const last = eaten
+      .map((meal) => meal.date)
+      .sort()
+      .pop();
+    return res.json({
+      synced: eaten.length,
+      message: last
+        ? `Synced ${eaten.length} meals from Google Fit, the last one from ${last}`
+        : `Google Fit has no meals from the last ${days} days`,
+    });
+  } catch (err) {
+    console.error('[FitSync] Food error:', err.message);
+    if (isExpired(err)) {
+      return res
+        .status(401)
+        .json({ error: 'Google session expired. Please log in again.' });
+    }
+    if (/insufficient/i.test(err.message)) {
+      return res.status(403).json({
+        error:
+          'Log out, log in again and allow access to your nutrition data in Google Fit.',
+      });
+    }
+    return res.status(500).json({ error: 'Could not sync food' });
   }
 };
