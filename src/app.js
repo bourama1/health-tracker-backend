@@ -68,7 +68,9 @@ app.use(
     name: 'session',
     keys: [sessionSecret],
     maxAge: 24 * 60 * 60 * 1000, // 24 hours
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    // Other websites must not be able to act as the logged-in user. The web app
+    // therefore calls /api on its own address, which is forwarded to this server.
+    sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
   })
 );
