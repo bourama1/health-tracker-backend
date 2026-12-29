@@ -17,7 +17,7 @@ const msToTime = (ms, tz = 'UTC') => {
     const minute = parts.find((p) => p.type === 'minute').value;
     return `${hour}:${minute}`;
   } catch (err) {
-    console.error(`[FitSync] Time formatting error for tz ${tz}:`, err.message);
+    console.error('[FitSync] Time formatting error for tz', tz, err.message);
     // Fallback to UTC
     const d = new Date(ms);
     return d.toISOString().slice(11, 16);
@@ -37,7 +37,7 @@ const msToDate = (ms, tz = 'UTC') => {
     const day = parts.find((p) => p.type === 'day').value;
     return `${year}-${month}-${day}`;
   } catch (err) {
-    console.error(`[FitSync] Date formatting error for tz ${tz}:`, err.message);
+    console.error('[FitSync] Date formatting error for tz', tz, err.message);
     return new Date(ms).toISOString().slice(0, 10);
   }
 };
