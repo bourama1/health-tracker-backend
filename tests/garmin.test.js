@@ -189,6 +189,35 @@ test('a refused key is explained and does not replace the good one', async () =>
   expect(res.body.error).toMatch(/refused the API key/);
 });
 
+test('waits and tries again when Garmin limits requests', async () => {
+  const { retryWaits } = require('../src/utils/garminClient');
+  const waits = [...retryWaits];
+  retryWaits.fill(1);
+  try {
+    const limited = (headers = {}) => ({
+      message: 'x',
+      response: { status: 429, headers },
+    });
+    axios.post
+      .mockRejectedValueOnce(limited())
+      .mockRejectedValueOnce(limited());
+    expect((await connect('my-key')).status).toBe(200);
+    expect(axios.post).toHaveBeenCalledTimes(3);
+
+    // Gives up in the end, and at once when asked to wait for long
+    axios.post.mockClear();
+    axios.post.mockRejectedValue(limited());
+    expect((await connect('my-key')).body.error).toMatch(/limiting requests/);
+    expect(axios.post).toHaveBeenCalledTimes(waits.length + 1);
+    axios.post.mockClear();
+    axios.post.mockRejectedValue(limited({ 'retry-after': '3600' }));
+    expect((await connect('my-key')).status).toBe(400);
+    expect(axios.post).toHaveBeenCalledTimes(1);
+  } finally {
+    retryWaits.splice(0, waits.length, ...waits);
+  }
+});
+
 test('sources can be turned off one by one', async () => {
   const change = async (body) =>
     (await api.patch('/api/user/settings').send(body)).body;
