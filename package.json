@@ -7,19 +7,21 @@
     "start": "node server.js",
     "dev": "concurrently \"nodemon server.js\" \"ngrok http --url=game-inspired-gar.ngrok-free.app 5000\"",
     "seed": "node src/scripts/seedExercises.js",
-    "test": "cross-env NODE_ENV=test DATABASE_NAME=:memory: jest --runInBand"
+    "test": "cross-env NODE_ENV=test DATABASE_NAME=:memory: NODE_OPTIONS=--experimental-vm-modules jest --runInBand"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@garmin/fitsdk": "^21.223.0",
     "axios": "^1.14.0",
     "cloudinary": "^1.41.3",
     "cookie-session": "^2.1.1",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
+    "fflate": "^0.8.4",
     "googleapis": "^171.4.0",
     "multer": "^2.1.1",
     "multer-storage-cloudinary": "^4.0.0",

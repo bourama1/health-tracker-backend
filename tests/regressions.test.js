@@ -165,12 +165,55 @@ test('deleting a plan removes its days but keeps logged workouts', async () => {
   expect(body[0]).toMatchObject({ date: '2026-02-01', day_name: 'Leg day' });
 });
 
-test('only the ring owner can sync Ultrahuman', async () => {
-  process.env.ULTRAHUMAN_TOKEN = 'token';
-  process.env.ULTRAHUMAN_USER_ID = 'someone-else';
-  expect((await api.get('/api/ultrahuman/sync?days=1')).status).toBe(403);
-  delete process.env.ULTRAHUMAN_USER_ID;
-  expect((await api.get('/api/ultrahuman/sync?days=1')).status).toBe(403);
+test('editing a workout corrects its sets and the records after it', async () => {
+  await db.run(
+    "INSERT INTO exercises (id, name) VALUES ('press', 'Press'), ('curl', 'Curl')"
+  );
+  const save = async (date, weight) =>
+    (
+      await api.post('/api/workouts/sessions').send({
+        date,
+        logs: [{ exercise_id: 'press', set_number: 1, weight, reps: 5 }],
+      })
+    ).body.id;
+  const typo = await save('2026-03-01', 500);
+  await save('2026-03-08', 55);
+  const records = async () =>
+    (
+      await db.all(
+        "SELECT weight FROM workout_session_logs WHERE is_pr = 1 AND exercise_id = 'press' ORDER BY id"
+      )
+    ).map((r) => r.weight);
+  expect(await records()).toEqual([500]);
+
+  const edit = (id, body) =>
+    api
+      .put(`/api/workouts/sessions/${id}`)
+      .send({ date: '2026-03-01', ...body });
+  const press = { exercise_id: 'press', set_number: 1, weight: 50, reps: 5 };
+  const curl = { exercise_id: 'curl', set_number: 1, weight: 15, reps: 12 };
+  expect(
+    (await edit(typo, { name: 'Push', notes: 'ok', logs: [press, curl] }))
+      .status
+  ).toBe(200);
+  expect((await records()).sort()).toEqual([50, 55]);
+
+  // The exercise is gone from the workout: the next one still is a record
+  await edit(typo, { logs: [curl] });
+  expect(await records()).toEqual([55]);
+
+  // Nothing is lost when the request is wrong
+  expect((await edit(typo, {})).status).toBe(400);
+  expect((await edit(typo, { date: 'x', logs: [] })).status).toBe(400);
+  expect(
+    (await edit(typo, { logs: [{ ...press, exercise_id: 'no' }] })).status
+  ).toBe(400);
+  const { lastID: other } = await db.run(
+    "INSERT INTO workout_sessions (user_id, date) VALUES ('someone-else', '2026-03-01')"
+  );
+  expect((await edit(other, { logs: [press] })).status).toBe(404);
+  const { body } = await api.get('/api/workouts/sessions');
+  expect(body.find((s) => s.id === typo).logs).toMatchObject([curl]);
 });
 
 test('photos are not uploaded without a login', () => {

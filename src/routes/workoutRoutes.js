@@ -21,6 +21,7 @@ router.put('/days/:day_id/exercises', c.updateDayExercises);
 // Sessions
 router.get('/sessions', c.getSessionHistory);
 router.post('/sessions', c.saveSession);
+router.put('/sessions/:id', c.updateSession);
 router.get('/sessions/last-for-day/:day_id', c.getLastSessionForDay);
 router.get('/sessions/last-performance', c.getLastPerformance);
 

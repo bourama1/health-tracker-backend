@@ -446,6 +446,12 @@ db.serialize(() => {
   addCol('sleep', 'restorative_sleep_percentage', 'REAL');
   addCol('sleep', 'movements', 'REAL');
   addCol('sleep', 'tosses_and_turns', 'REAL');
+  addCol('sleep', 'spo2', 'REAL');
+  addCol('sleep', 'respiration', 'REAL');
+  addCol('activity', 'calories', 'REAL');
+  addCol('activity', 'floors', 'REAL');
+  addCol('activity', 'stress', 'REAL');
+  addCol('activity', 'body_battery_low', 'REAL');
 
   // Ensure unique indexes exist for ON CONFLICT to work in PostgreSQL
   safeRun(`DROP INDEX IF EXISTS idx_sleep_date`);
@@ -542,6 +548,10 @@ db.serialize(() => {
 
   addCol('workout_sessions', 'notes', 'TEXT');
   addCol('workout_sessions', 'name', 'TEXT');
+  addCol('workout_sessions', 'garmin_activity_id', 'TEXT');
+  safeRun(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_workout_sessions_garmin ON workout_sessions(user_id, garmin_activity_id)`
+  );
 
   addCol('nutrition_meals', 'mfp_entry_id', 'TEXT');
 
