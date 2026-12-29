@@ -1,13 +1,15 @@
 const path = require('path');
 require('dotenv').config();
 
+// Tests delete data, so they must never reach the DATABASE_URL in a local .env
 const isProduction =
-  process.env.RENDER === 'true' ||
-  !!process.env.RENDER ||
-  process.env.NODE_ENV === 'production' ||
-  (process.env.DATABASE_URL &&
-    (process.env.DATABASE_URL.startsWith('postgres://') ||
-      process.env.DATABASE_URL.startsWith('postgresql://')));
+  process.env.NODE_ENV !== 'test' &&
+  (process.env.RENDER === 'true' ||
+    !!process.env.RENDER ||
+    process.env.NODE_ENV === 'production' ||
+    (process.env.DATABASE_URL &&
+      (process.env.DATABASE_URL.startsWith('postgres://') ||
+        process.env.DATABASE_URL.startsWith('postgresql://'))));
 
 console.error(
   `[DB] Detected environment: ${
