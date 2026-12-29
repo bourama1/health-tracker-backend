@@ -1,5 +1,21 @@
 const db = require('../config/db');
-const { calculateSleepScore } = require('../utils/sleepScore');
+
+const SLEEP_FIELDS = [
+  'bedtime',
+  'wake_time',
+  'rhr',
+  'hrv',
+  'sleep_score',
+  'temp_dev',
+  'recovery_index',
+  'deep_sleep_minutes',
+  'rem_sleep_minutes',
+  'light_minutes',
+  'awake_minutes',
+  'restorative_sleep_percentage',
+  'movements',
+  'tosses_and_turns',
+];
 
 exports.getAllSleep = (req, res) => {
   if (!req.session.user) {
@@ -18,67 +34,23 @@ exports.createSleep = (req, res) => {
     return res.status(401).json({ error: 'Not authenticated' });
   }
 
-  const {
-    date,
-    bedtime,
-    wake_time,
-    rhr,
-    hrv,
-    sleep_score,
-    temp_dev,
-    recovery_index,
-    deep_sleep_minutes,
-    rem_sleep_minutes,
-    light_minutes,
-    awake_minutes,
-    restorative_sleep_percentage,
-    movements,
-    tosses_and_turns,
-  } = req.body;
+  const { date } = req.body;
 
   if (!date) {
     return res.status(400).json({ error: 'Date is required' });
   }
 
-  const query = `INSERT INTO sleep (
-                  user_id, date, bedtime, wake_time, rhr, hrv, sleep_score, temp_dev, recovery_index,
-                  deep_sleep_minutes, rem_sleep_minutes, light_minutes, awake_minutes,
-                  restorative_sleep_percentage, movements, tosses_and_turns
-                 ) 
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(user_id, date) DO UPDATE SET
-                 bedtime=excluded.bedtime,
-                 wake_time=excluded.wake_time,
-                 rhr=excluded.rhr,
-                 hrv=excluded.hrv,
-                 sleep_score=excluded.sleep_score,
-                 temp_dev=excluded.temp_dev,
-                 recovery_index=excluded.recovery_index,
-                 deep_sleep_minutes=excluded.deep_sleep_minutes,
-                 rem_sleep_minutes=excluded.rem_sleep_minutes,
-                 light_minutes=excluded.light_minutes,
-                 awake_minutes=excluded.awake_minutes,
-                 restorative_sleep_percentage=excluded.restorative_sleep_percentage,
-                 movements=excluded.movements,
-                 tosses_and_turns=excluded.tosses_and_turns`;
-
+  // Fields that were not sent keep their stored value
+  const fields = SLEEP_FIELDS.filter((f) => req.body[f] !== undefined);
+  const columns = ['user_id', 'date', ...fields];
+  const query = `INSERT INTO sleep (${columns.join(', ')})
+    VALUES (${columns.map(() => '?').join(', ')})
+    ON CONFLICT(user_id, date) DO UPDATE SET
+      ${['date', ...fields].map((f) => `${f} = excluded.${f}`).join(', ')}`;
   const params = [
     req.session.user.id,
     date,
-    bedtime,
-    wake_time,
-    rhr,
-    hrv,
-    sleep_score,
-    temp_dev,
-    recovery_index,
-    deep_sleep_minutes,
-    rem_sleep_minutes,
-    light_minutes,
-    awake_minutes,
-    restorative_sleep_percentage,
-    movements,
-    tosses_and_turns,
+    ...fields.map((f) => (req.body[f] === '' ? null : req.body[f])),
   ];
 
   db.run(query, params, function (err) {

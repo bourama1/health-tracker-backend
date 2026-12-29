@@ -14,6 +14,13 @@ const getOAuth2Client = () => {
       'http://localhost:5000/api/auth/google/callback'
   );
 };
+
+// The access token is appended to this URL, so it may only open our own app.
+const getMobileRedirect = ({ redirect }) =>
+  typeof redirect === 'string' && redirect.startsWith('healthtracker://')
+    ? redirect
+    : 'healthtracker://';
+
 // Redirect to Google login
 router.get('/google', (req, res) => {
   const { platform, redirect } = req.query;
@@ -36,7 +43,7 @@ router.get('/google/callback', async (req, res) => {
 
   let stateData = {};
   try {
-    stateData = JSON.parse(state || '{}');
+    stateData = JSON.parse(state || '{}') || {};
   } catch (e) {
     stateData = { platform: state }; // Fallback for old simple state
   }
@@ -66,7 +73,7 @@ router.get('/google/callback', async (req, res) => {
 
     // If platform was 'mobile', redirect to the provided redirect URL or default
     if (stateData.platform === 'mobile') {
-      const mobileRedirect = stateData.redirect || 'healthtrackermobile://auth';
+      const mobileRedirect = getMobileRedirect(stateData);
       const token = tokens.access_token;
       console.log('[Auth] Redirecting back to mobile with token');
       return res.redirect(
@@ -79,7 +86,7 @@ router.get('/google/callback', async (req, res) => {
   } catch (error) {
     console.error('Error during Google Auth callback:', error);
     if (stateData.platform === 'mobile') {
-      const mobileRedirect = stateData.redirect || 'healthtrackermobile://auth';
+      const mobileRedirect = getMobileRedirect(stateData);
       return res.redirect(
         `${mobileRedirect}${mobileRedirect.includes('?') ? '&' : '?'}status=failure`
       );
@@ -99,6 +106,13 @@ router.post('/google/verify', async (req, res) => {
 
   try {
     const oauth2Client = getOAuth2Client();
+
+    // Tokens issued to other apps must not log anyone in here
+    const tokenInfo = await oauth2Client.getTokenInfo(tokenToUse);
+    if (tokenInfo.aud !== process.env.GOOGLE_CLIENT_ID) {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
     oauth2Client.setCredentials({ access_token: tokenToUse });
 
     // Fetch user profile info

@@ -31,10 +31,10 @@ exports.saveEntry = (req, res) => {
     [
       req.session.user.id,
       date,
-      prompt1 || '',
-      prompt2 || '',
-      prompt3 || '',
-      prompt4 || '',
+      prompt1 ?? null,
+      prompt2 ?? null,
+      prompt3 ?? null,
+      prompt4 ?? null,
     ],
     function (err) {
       if (err) return res.status(400).json({ error: err.message });

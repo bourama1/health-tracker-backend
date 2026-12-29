@@ -1,5 +1,8 @@
 const db = require('../config/db');
 
+// The web form sends '' for a metric that was not picked
+const metric = (value) => (value === '' ? null : (value ?? null));
+
 exports.getAllEntries = (req, res) => {
   if (!req.session.user) {
     return res.status(401).json({ error: 'Not authenticated' });
@@ -38,11 +41,11 @@ exports.createEntry = (req, res) => {
   const params = [
     req.session.user.id,
     date,
-    energy ?? null,
-    mood ?? null,
-    composure ?? null,
-    physicality ?? null,
-    connectivity ?? null,
+    metric(energy),
+    metric(mood),
+    metric(composure),
+    metric(physicality),
+    metric(connectivity),
     notes ?? null,
   ];
 
@@ -58,7 +61,7 @@ exports.createEntry = (req, res) => {
   });
 };
 
-exports.saveCheckin = (req, res) => {
+exports.saveCheckin = async (req, res) => {
   if (!req.session.user)
     return res.status(401).json({ error: 'Not authenticated' });
 
@@ -93,11 +96,11 @@ exports.saveCheckin = (req, res) => {
   const mentalParams = [
     userId,
     date,
-    energy ?? null,
-    mood ?? null,
-    composure ?? null,
-    physicality ?? null,
-    connectivity ?? null,
+    metric(energy),
+    metric(mood),
+    metric(composure),
+    metric(physicality),
+    metric(connectivity),
     notes ?? null,
   ];
 
@@ -114,30 +117,21 @@ exports.saveCheckin = (req, res) => {
   const journalParams = [
     userId,
     date,
-    prompt1 || '',
-    prompt2 || '',
-    prompt3 || '',
-    prompt4 || '',
+    prompt1 ?? null,
+    prompt2 ?? null,
+    prompt3 ?? null,
+    prompt4 ?? null,
   ];
 
-  db.serialize(() => {
-    db.run('BEGIN', () => {
-      db.run(mentalQuery, mentalParams, function (err) {
-        if (err) {
-          db.run('ROLLBACK');
-          return res.status(400).json({ error: err.message });
-        }
-        db.run(journalQuery, journalParams, function (err) {
-          if (err) {
-            db.run('ROLLBACK');
-            return res.status(400).json({ error: err.message });
-          }
-          db.run('COMMIT');
-          res.json({ message: 'Check-in saved successfully' });
-        });
-      });
+  try {
+    await db.transaction(async (tx) => {
+      await tx.run(mentalQuery, mentalParams);
+      await tx.run(journalQuery, journalParams);
     });
-  });
+    res.json({ message: 'Check-in saved successfully' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 };
 
 exports.getCheckin = (req, res) => {

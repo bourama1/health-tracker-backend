@@ -6,8 +6,8 @@ A robust Node.js backend for a comprehensive health and fitness tracking applica
 
 - **Authentication:** Google OAuth2 integration for secure user login.
 - **Measurements:** Track bodyweight, body fat, and various body part measurements (chest, waist, biceps, etc.).
-- **Progress Photos:** Upload and manage front, side, and back view photos. Supports local storage and Cloudinary integration.
-- **Sleep Tracking:** Log bedtime, wake time, resting heart rate (RHR), and sleep quality metrics. Includes automated sleep score calculation (0-100) based on duration, efficiency, RHR, HRV, and sleep stages.
+- **Progress Photos:** Upload and manage front, side, and back view photos. Stored on Cloudinary.
+- **Sleep Tracking:** Log bedtime, wake time, resting heart rate (RHR), and sleep quality metrics.
 - **Google Fit Integration:** Synchronize sleep data directly from Google Fit.
 - **Workout Management:**
   - Comprehensive exercise database (automatically seeded on startup and every 7 days).
@@ -57,7 +57,7 @@ A robust Node.js backend for a comprehensive health and fitness tracking applica
     Essential variables:
     - `GOOGLE_CLIENT_ID`: Your Google OAuth2 Client ID.
     - `GOOGLE_CLIENT_SECRET`: Your Google OAuth2 Client Secret.
-    - `SESSION_SECRET`: A secret string for session encryption.
+    - `SESSION_SECRET`: A secret string for signing sessions. The server does not start without it.
     - `FRONTEND_URL`: The URL of your frontend application (e.g., `http://localhost:3000`).
     - `CLOUDINARY_CLOUD_NAME`: Your Cloudinary cloud name.
     - `CLOUDINARY_API_KEY`: Your Cloudinary API key.

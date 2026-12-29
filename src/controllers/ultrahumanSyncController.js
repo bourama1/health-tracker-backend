@@ -26,6 +26,13 @@ exports.syncUltrahumanData = async (req, res) => {
       .json({ error: 'Ultrahuman API token not configured on server' });
   }
 
+  // The token belongs to one person, so only that account may import the data
+  if (userId !== process.env.ULTRAHUMAN_USER_ID) {
+    return res
+      .status(403)
+      .json({ error: 'Ultrahuman sync is not enabled for this account' });
+  }
+
   console.log(
     `[UltrahumanSync] Starting sync for user ${userId} (${userEmail}), days: ${days}`
   );

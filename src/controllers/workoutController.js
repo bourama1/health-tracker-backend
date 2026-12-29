@@ -67,6 +67,12 @@ db.serialize(() => {
   );
 });
 
+// Tells the client whether it may edit an exercise, without exposing the owner
+const forUser = ({ user_id, ...exercise }, req) => ({
+  ...exercise,
+  is_mine: user_id === req.session.user.id,
+});
+
 // ─── Exercises ───────────────────────────────────────────────────────────────
 
 exports.getAllExercises = async (req, res) => {
@@ -108,7 +114,7 @@ exports.getAllExercises = async (req, res) => {
     }
     sql += ` ORDER BY name ASC`;
     const rows = await dbAll(sql, params);
-    res.json(rows);
+    res.json(rows.map((row) => forUser(row, req)));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -130,7 +136,7 @@ exports.getExerciseById = async (req, res) => {
         ex.instructions = JSON.parse(ex.instructions);
       } catch (_) {}
     }
-    res.json(ex);
+    res.json(forUser(ex, req));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -198,7 +204,11 @@ const slugify = (name) =>
     .replace(/(^-|-$)/g, '');
 
 const toCsv = (val) => {
-  if (Array.isArray(val)) return val.map((v) => v.trim()).filter(Boolean).join(', ');
+  if (Array.isArray(val))
+    return val
+      .map((v) => v.trim())
+      .filter(Boolean)
+      .join(', ');
   if (typeof val === 'string') return val.trim();
   return '';
 };
@@ -226,7 +236,9 @@ exports.createExercise = async (req, res) => {
 
     let id = `custom-${slugify(name)}`;
     if (!id || id === 'custom-') {
-      return res.status(400).json({ error: 'Could not generate a valid id from that name' });
+      return res
+        .status(400)
+        .json({ error: 'Could not generate a valid id from that name' });
     }
     // Avoid clobbering an existing exercise (custom or seeded) with the same slug.
     let candidate = id;
@@ -245,8 +257,8 @@ exports.createExercise = async (req, res) => {
 
     await dbRun(
       `INSERT INTO exercises
-        (id, name, category, equipment, primary_muscles, secondary_muscles, force, level, mechanic, instructions)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, name, category, equipment, primary_muscles, secondary_muscles, force, level, mechanic, instructions, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         name.trim(),
@@ -258,11 +270,12 @@ exports.createExercise = async (req, res) => {
         level || null,
         mechanic || null,
         instructionsJson,
+        req.session.user.id,
       ]
     );
 
     const created = await dbGet(`SELECT * FROM exercises WHERE id = ?`, [id]);
-    res.status(201).json(created);
+    res.status(201).json(forUser(created, req));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -277,6 +290,11 @@ exports.updateExercise = async (req, res) => {
       req.params.id,
     ]);
     if (!existing) return res.status(404).json({ error: 'Exercise not found' });
+    if (existing.user_id !== req.session.user.id) {
+      return res
+        .status(403)
+        .json({ error: 'You can only change exercises you created' });
+    }
 
     const {
       name,
@@ -308,8 +326,12 @@ exports.updateExercise = async (req, res) => {
         name?.trim() || existing.name,
         category ?? existing.category,
         equipment ?? existing.equipment,
-        primary_muscles !== undefined ? toCsv(primary_muscles) : existing.primary_muscles,
-        secondary_muscles !== undefined ? toCsv(secondary_muscles) : existing.secondary_muscles,
+        primary_muscles !== undefined
+          ? toCsv(primary_muscles)
+          : existing.primary_muscles,
+        secondary_muscles !== undefined
+          ? toCsv(secondary_muscles)
+          : existing.secondary_muscles,
         force ?? existing.force,
         level ?? existing.level,
         mechanic ?? existing.mechanic,
@@ -321,7 +343,7 @@ exports.updateExercise = async (req, res) => {
     const updated = await dbGet(`SELECT * FROM exercises WHERE id = ?`, [
       req.params.id,
     ]);
-    res.json(updated);
+    res.json(forUser(updated, req));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -333,6 +355,15 @@ exports.deleteExercise = async (req, res) => {
   }
   try {
     const { id } = req.params;
+    const existing = await dbGet(`SELECT user_id FROM exercises WHERE id = ?`, [
+      id,
+    ]);
+    if (!existing) return res.status(404).json({ error: 'Exercise not found' });
+    if (existing.user_id !== req.session.user.id) {
+      return res
+        .status(403)
+        .json({ error: 'You can only change exercises you created' });
+    }
     const [inPlans] = await dbAll(
       `SELECT COUNT(*) as cnt FROM workout_day_exercises WHERE exercise_id = ?`,
       [id]
@@ -347,10 +378,7 @@ exports.deleteExercise = async (req, res) => {
           'This exercise is used in a workout plan or logged session, so it can\u2019t be deleted.',
       });
     }
-    const result = await dbRun(`DELETE FROM exercises WHERE id = ?`, [id]);
-    if (!result.changes) {
-      return res.status(404).json({ error: 'Exercise not found' });
-    }
+    await dbRun(`DELETE FROM exercises WHERE id = ?`, [id]);
     res.json({ success: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -358,6 +386,16 @@ exports.deleteExercise = async (req, res) => {
 };
 
 // ─── Plans ────────────────────────────────────────────────────────────────────
+
+// Logged workouts outlive their plan day, under the name the day had
+const detachSessions = (tx, where, param) =>
+  tx.run(
+    `UPDATE workout_sessions
+     SET name = COALESCE(name, (SELECT d.name FROM workout_days d WHERE d.id = day_id)),
+         day_id = NULL
+     WHERE ${where}`,
+    [param]
+  );
 
 exports.getPlans = async (req, res) => {
   if (!req.session.user) {
@@ -445,56 +483,54 @@ exports.createPlan = async (req, res) => {
   if (!name) return res.status(400).json({ error: 'Plan name is required' });
 
   try {
-    await dbRun('BEGIN TRANSACTION');
-    const { lastID: planId } = await dbRun(
-      `INSERT INTO workout_plans (user_id, name, description) VALUES (?, ?, ?)`,
-      [req.session.user.id, name, description]
-    );
+    const planId = await db.transaction(async (tx) => {
+      const { lastID: planId } = await tx.run(
+        `INSERT INTO workout_plans (user_id, name, description) VALUES (?, ?, ?)`,
+        [req.session.user.id, name, description]
+      );
 
-    if (days && days.length > 0) {
-      for (let dayIndex = 0; dayIndex < days.length; dayIndex++) {
-        const day = days[dayIndex];
-        const scheduledStr = Array.isArray(day.scheduled_days)
-          ? day.scheduled_days.join(',')
-          : '';
-        const { lastID: dayId } = await dbRun(
-          `INSERT INTO workout_days (plan_id, name, day_order, scheduled_days) VALUES (?, ?, ?, ?)`,
-          [planId, day.name, dayIndex, scheduledStr]
-        );
-        if (day.exercises && day.exercises.length > 0) {
-          for (let exIdx = 0; exIdx < day.exercises.length; exIdx++) {
-            const ex = day.exercises[exIdx];
-            await dbRun(
-              `INSERT INTO workout_day_exercises
+      if (days && days.length > 0) {
+        for (let dayIndex = 0; dayIndex < days.length; dayIndex++) {
+          const day = days[dayIndex];
+          const scheduledStr = Array.isArray(day.scheduled_days)
+            ? day.scheduled_days.join(',')
+            : '';
+          const { lastID: dayId } = await tx.run(
+            `INSERT INTO workout_days (plan_id, name, day_order, scheduled_days) VALUES (?, ?, ?, ?)`,
+            [planId, day.name, dayIndex, scheduledStr]
+          );
+          if (day.exercises && day.exercises.length > 0) {
+            for (let exIdx = 0; exIdx < day.exercises.length; exIdx++) {
+              const ex = day.exercises[exIdx];
+              await tx.run(
+                `INSERT INTO workout_day_exercises
                 (day_id, exercise_id, default_sets, default_reps, default_weight, exercise_order, exercise_type, target_rpe, reps_min, reps_max, notes, rest_seconds, tempo)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                dayId || currentDayId || day_id,
-                ex.exercise_id,
-                ex.sets,
-                ex.reps,
-                ex.weight || 0,
-                exIdx,
-                ex.exercise_type || 'weighted',
-                ex.target_rpe || null,
-                ex.reps_min || null,
-                ex.reps_max || null,
-                ex.notes || null,
-                ex.rest_seconds || null,
-                ex.tempo || null,
-              ]
-            );
+                [
+                  dayId,
+                  ex.exercise_id,
+                  ex.sets || null,
+                  ex.reps || null,
+                  ex.weight || 0,
+                  exIdx,
+                  ex.exercise_type || 'weighted',
+                  ex.target_rpe || null,
+                  ex.reps_min || null,
+                  ex.reps_max || null,
+                  ex.notes || null,
+                  ex.rest_seconds || null,
+                  ex.tempo || null,
+                ]
+              );
+            }
           }
         }
       }
-    }
 
-    await dbRun('COMMIT');
+      return planId;
+    });
     res.json({ id: planId, message: 'Workout plan created successfully' });
   } catch (err) {
-    try {
-      await dbRun('ROLLBACK');
-    } catch (_) {}
     res.status(400).json({ error: err.message });
   }
 };
@@ -507,103 +543,99 @@ exports.updatePlan = async (req, res) => {
   const { name, description, days } = req.body;
 
   try {
-    await dbRun('BEGIN TRANSACTION');
+    await db.transaction(async (tx) => {
+      // Verify ownership
+      const plan = await tx.all(
+        'SELECT id FROM workout_plans WHERE id = ? AND user_id = ?',
+        [id, req.session.user.id]
+      );
+      if (!plan.length) {
+        throw new Error('Plan not found or not authorized');
+      }
 
-    // Verify ownership
-    const plan = await dbAll(
-      'SELECT id FROM workout_plans WHERE id = ? AND user_id = ?',
-      [id, req.session.user.id]
-    );
-    if (!plan.length) {
-      throw new Error('Plan not found or not authorized');
-    }
+      // Update plan info
+      await tx.run(
+        'UPDATE workout_plans SET name = ?, description = ? WHERE id = ?',
+        [name, description, id]
+      );
 
-    // Update plan info
-    await dbRun(
-      'UPDATE workout_plans SET name = ?, description = ? WHERE id = ?',
-      [name, description, id]
-    );
+      // Get existing days to manage them surgically
+      const existingDays = await tx.all(
+        'SELECT id FROM workout_days WHERE plan_id = ?',
+        [id]
+      );
+      const existingDayIds = existingDays.map((d) => d.id);
+      const processedDayIds = [];
 
-    // Get existing days to manage them surgically
-    const existingDays = await dbAll(
-      'SELECT id FROM workout_days WHERE plan_id = ?',
-      [id]
-    );
-    const existingDayIds = existingDays.map((d) => d.id);
-    const processedDayIds = [];
+      if (days && days.length > 0) {
+        for (let dayIndex = 0; dayIndex < days.length; dayIndex++) {
+          const day = days[dayIndex];
+          const scheduledStr = Array.isArray(day.scheduled_days)
+            ? day.scheduled_days.join(',')
+            : '';
 
-    if (days && days.length > 0) {
-      for (let dayIndex = 0; dayIndex < days.length; dayIndex++) {
-        const day = days[dayIndex];
-        const scheduledStr = Array.isArray(day.scheduled_days)
-          ? day.scheduled_days.join(',')
-          : '';
+          let currentDayId;
 
-        let currentDayId;
+          if (day.id && existingDayIds.includes(day.id)) {
+            // Update existing day
+            await tx.run(
+              'UPDATE workout_days SET name = ?, day_order = ?, scheduled_days = ? WHERE id = ?',
+              [day.name, dayIndex, scheduledStr, day.id]
+            );
+            currentDayId = day.id;
+            processedDayIds.push(currentDayId);
+          } else {
+            // Insert new day
+            const { lastID } = await tx.run(
+              `INSERT INTO workout_days (plan_id, name, day_order, scheduled_days) VALUES (?, ?, ?, ?)`,
+              [id, day.name, dayIndex, scheduledStr]
+            );
+            currentDayId = lastID;
+          }
 
-        if (day.id && existingDayIds.includes(day.id)) {
-          // Update existing day
-          await dbRun(
-            'UPDATE workout_days SET name = ?, day_order = ?, scheduled_days = ? WHERE id = ?',
-            [day.name, dayIndex, scheduledStr, day.id]
-          );
-          currentDayId = day.id;
-          processedDayIds.push(currentDayId);
-        } else {
-          // Insert new day
-          const { lastID } = await dbRun(
-            `INSERT INTO workout_days (plan_id, name, day_order, scheduled_days) VALUES (?, ?, ?, ?)`,
-            [id, day.name, dayIndex, scheduledStr]
-          );
-          currentDayId = lastID;
-        }
-
-        // Surgical update for exercises within the day: delete and re-insert (safe as nothing links to wde_id)
-        await dbRun('DELETE FROM workout_day_exercises WHERE day_id = ?', [
-          currentDayId,
-        ]);
-        if (day.exercises && day.exercises.length > 0) {
-          for (let exIdx = 0; exIdx < day.exercises.length; exIdx++) {
-            const ex = day.exercises[exIdx];
-            await dbRun(
-              `INSERT INTO workout_day_exercises
+          // Surgical update for exercises within the day: delete and re-insert (safe as nothing links to wde_id)
+          await tx.run('DELETE FROM workout_day_exercises WHERE day_id = ?', [
+            currentDayId,
+          ]);
+          if (day.exercises && day.exercises.length > 0) {
+            for (let exIdx = 0; exIdx < day.exercises.length; exIdx++) {
+              const ex = day.exercises[exIdx];
+              await tx.run(
+                `INSERT INTO workout_day_exercises
                 (day_id, exercise_id, default_sets, default_reps, default_weight, exercise_order, exercise_type, target_rpe, reps_min, reps_max, notes, rest_seconds, tempo)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                currentDayId,
-                ex.exercise_id,
-                ex.sets,
-                ex.reps,
-                ex.weight || 0,
-                exIdx,
-                ex.exercise_type || 'weighted',
-                ex.target_rpe || null,
-                ex.reps_min || null,
-                ex.reps_max || null,
-                ex.notes || null,
-                ex.rest_seconds || null,
-                ex.tempo || null,
-              ]
-            );
+                [
+                  currentDayId,
+                  ex.exercise_id,
+                  ex.sets || null,
+                  ex.reps || null,
+                  ex.weight || 0,
+                  exIdx,
+                  ex.exercise_type || 'weighted',
+                  ex.target_rpe || null,
+                  ex.reps_min || null,
+                  ex.reps_max || null,
+                  ex.notes || null,
+                  ex.rest_seconds || null,
+                  ex.tempo || null,
+                ]
+              );
+            }
           }
         }
       }
-    }
 
-    // Delete days that were removed from the plan
-    const daysToDelete = existingDayIds.filter(
-      (oldId) => !processedDayIds.includes(oldId)
-    );
-    for (const deleteId of daysToDelete) {
-      await dbRun('DELETE FROM workout_days WHERE id = ?', [deleteId]);
-    }
-
-    await dbRun('COMMIT');
+      // Delete days that were removed from the plan
+      const daysToDelete = existingDayIds.filter(
+        (oldId) => !processedDayIds.includes(oldId)
+      );
+      for (const deleteId of daysToDelete) {
+        await detachSessions(tx, 'day_id = ?', deleteId);
+        await tx.run('DELETE FROM workout_days WHERE id = ?', [deleteId]);
+      }
+    });
     res.json({ message: 'Plan updated successfully' });
   } catch (err) {
-    try {
-      await dbRun('ROLLBACK');
-    } catch (_) {}
     res.status(400).json({ error: err.message });
   }
 };
@@ -616,55 +648,52 @@ exports.updateDayExercises = async (req, res) => {
   const { exercises } = req.body;
 
   try {
-    await dbRun('BEGIN TRANSACTION');
-
-    // Verify ownership via plan
-    const day = await dbAll(
-      `SELECT wd.id FROM workout_days wd
+    await db.transaction(async (tx) => {
+      // Verify ownership via plan
+      const day = await tx.all(
+        `SELECT wd.id FROM workout_days wd
        JOIN workout_plans wp ON wd.plan_id = wp.id
        WHERE wd.id = ? AND wp.user_id = ?`,
-      [day_id, req.session.user.id]
-    );
-    if (!day.length) {
-      throw new Error('Day not found or not authorized');
-    }
+        [day_id, req.session.user.id]
+      );
+      if (!day.length) {
+        throw new Error('Day not found or not authorized');
+      }
 
-    // Delete existing exercises for this day
-    await dbRun('DELETE FROM workout_day_exercises WHERE day_id = ?', [day_id]);
+      // Delete existing exercises for this day
+      await tx.run('DELETE FROM workout_day_exercises WHERE day_id = ?', [
+        day_id,
+      ]);
 
-    // Insert new exercises
-    if (exercises && exercises.length > 0) {
-      for (let exIdx = 0; exIdx < exercises.length; exIdx++) {
-        const ex = exercises[exIdx];
-        await dbRun(
-          `INSERT INTO workout_day_exercises
+      // Insert new exercises
+      if (exercises && exercises.length > 0) {
+        for (let exIdx = 0; exIdx < exercises.length; exIdx++) {
+          const ex = exercises[exIdx];
+          await tx.run(
+            `INSERT INTO workout_day_exercises
         (day_id, exercise_id, default_sets, default_reps, default_weight, exercise_order, exercise_type, target_rpe, reps_min, reps_max, notes, rest_seconds, tempo)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            day_id,
-            ex.exercise_id,
-            ex.sets,
-            ex.reps,
-            ex.weight || 0,
-            exIdx,
-            ex.exercise_type || 'weighted',
-            ex.target_rpe || null,
-            ex.reps_min || null,
-            ex.reps_max || null,
-            ex.notes || null,
-            ex.rest_seconds || null,
-            ex.tempo || null,
-          ]
-        );
+            [
+              day_id,
+              ex.exercise_id,
+              ex.sets || null,
+              ex.reps || null,
+              ex.weight || 0,
+              exIdx,
+              ex.exercise_type || 'weighted',
+              ex.target_rpe || null,
+              ex.reps_min || null,
+              ex.reps_max || null,
+              ex.notes || null,
+              ex.rest_seconds || null,
+              ex.tempo || null,
+            ]
+          );
+        }
       }
-    }
-
-    await dbRun('COMMIT');
+    });
     res.json({ message: 'Day exercises updated successfully' });
   } catch (err) {
-    try {
-      await dbRun('ROLLBACK');
-    } catch (_) {}
     res.status(400).json({ error: err.message });
   }
 };
@@ -674,10 +703,21 @@ exports.deletePlan = async (req, res) => {
     return res.status(401).json({ error: 'Not authenticated' });
   }
   try {
-    await dbRun(`DELETE FROM workout_plans WHERE id = ? AND user_id = ?`, [
-      req.params.id,
-      req.session.user.id,
-    ]);
+    const { id } = req.params;
+    const userId = req.session.user.id;
+    await db.transaction(async (tx) => {
+      const plan = await tx.get(
+        `SELECT id FROM workout_plans WHERE id = ? AND user_id = ?`,
+        [id, userId]
+      );
+      if (!plan) return;
+      await detachSessions(
+        tx,
+        'day_id IN (SELECT id FROM workout_days WHERE plan_id = ?)',
+        id
+      );
+      await tx.run(`DELETE FROM workout_plans WHERE id = ?`, [id]);
+    });
     res.json({ message: 'Plan deleted' });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -733,51 +773,49 @@ exports.saveSession = async (req, res) => {
   if (!date) return res.status(400).json({ error: 'date is required' });
 
   try {
-    await dbRun('BEGIN TRANSACTION');
-    const { lastID: sessionId } = await dbRun(
-      `INSERT INTO workout_sessions (user_id, day_id, date, name, notes) VALUES (?, ?, ?, ?, ?)`,
-      [req.session.user.id, day_id || null, date, name || null, notes || null]
-    );
+    const sessionId = await db.transaction(async (tx) => {
+      const { lastID: sessionId } = await tx.run(
+        `INSERT INTO workout_sessions (user_id, day_id, date, name, notes) VALUES (?, ?, ?, ?, ?)`,
+        [req.session.user.id, day_id || null, date, name || null, notes || null]
+      );
 
-    if (logs && logs.length > 0) {
-      for (const log of logs) {
-        // Scope PR check to user
-        const prCheck = await dbAll(
-          `SELECT MAX(wsl.weight) as max_weight
+      if (logs && logs.length > 0) {
+        for (const log of logs) {
+          // Scope PR check to user
+          const prCheck = await tx.all(
+            `SELECT MAX(wsl.weight) as max_weight
            FROM workout_session_logs wsl
            JOIN workout_sessions ws ON wsl.session_id = ws.id
            WHERE wsl.exercise_id = ? AND ws.user_id = ?`,
-          [log.exercise_id, req.session.user.id]
-        );
-        const prevMax = prCheck[0]?.max_weight ?? 0;
-        const isPR = log.weight != null && log.weight > prevMax ? 1 : 0;
+            [log.exercise_id, req.session.user.id]
+          );
+          const prevMax = prCheck[0]?.max_weight ?? 0;
+          const isPR = log.weight != null && log.weight > prevMax ? 1 : 0;
 
-        await dbRun(
-          `INSERT INTO workout_session_logs
+          await tx.run(
+            `INSERT INTO workout_session_logs
             (session_id, exercise_id, set_number, weight, reps, rpe, notes, duration_seconds, is_pr, tempo)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            sessionId,
-            log.exercise_id,
-            log.set_number,
-            log.weight ?? null,
-            log.reps ?? null,
-            log.rpe ?? null,
-            log.notes ?? null,
-            log.duration_seconds ?? null,
-            isPR,
-            log.tempo ?? null,
-          ]
-        );
+            [
+              sessionId,
+              log.exercise_id,
+              log.set_number,
+              log.weight ?? null,
+              log.reps ?? null,
+              log.rpe ?? null,
+              log.notes ?? null,
+              log.duration_seconds ?? null,
+              isPR,
+              log.tempo ?? null,
+            ]
+          );
+        }
       }
-    }
 
-    await dbRun('COMMIT');
+      return sessionId;
+    });
     res.json({ id: sessionId, message: 'Workout session saved successfully' });
   } catch (err) {
-    try {
-      await dbRun('ROLLBACK');
-    } catch (_) {}
     res.status(400).json({ error: err.message });
   }
 };
@@ -792,7 +830,7 @@ exports.getSessionHistory = async (req, res) => {
       `
       SELECT
         ws.id as session_id, ws.date, ws.name as session_custom_name, ws.notes as session_notes,
-        COALESCE(wd.name, CASE WHEN ws.day_id IS NULL THEN 'Ad-hoc' ELSE 'Deleted Day' END) as day_name,
+        COALESCE(wd.name, ws.name, CASE WHEN ws.day_id IS NULL THEN 'Ad-hoc' ELSE 'Deleted Day' END) as day_name,
         CASE 
           WHEN ws.day_id IS NULL THEN NULL 
           ELSE COALESCE(wp.name, 'Deleted Plan') 

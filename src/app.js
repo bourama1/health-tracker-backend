@@ -1,7 +1,6 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
 const cookieSession = require('cookie-session');
 
 // Import Routes
@@ -22,6 +21,13 @@ const statBuilderRoutes = require('./routes/statBuilderRoutes');
 const todoRoutes = require('./routes/todoRoutes');
 
 const app = express();
+
+const sessionSecret =
+  process.env.SESSION_SECRET ||
+  (process.env.NODE_ENV === 'test' ? 'test-secret' : null);
+if (!sessionSecret) {
+  throw new Error('SESSION_SECRET is not set. See .env.example.');
+}
 
 // Trust Render's (and any other PaaS) reverse proxy so that
 // req.secure is true and secure cookies are set correctly over HTTPS
@@ -60,9 +66,11 @@ app.use(express.urlencoded({ extended: true }));
 app.use(
   cookieSession({
     name: 'session',
-    keys: [process.env.SESSION_SECRET || 'health-tracker-secret'],
+    keys: [sessionSecret],
     maxAge: 24 * 60 * 60 * 1000, // 24 hours
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    // Other websites must not be able to act as the logged-in user. The web app
+    // therefore calls /api on its own address, which is forwarded to this server.
+    sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
   })
 );
@@ -78,9 +86,6 @@ if (process.env.NODE_ENV === 'test') {
     next();
   });
 }
-
-// Serve uploaded photos statically (for local development if still needed)
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Simple request logger
 app.use((req, res, next) => {
