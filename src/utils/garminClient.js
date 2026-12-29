@@ -8,6 +8,30 @@ const TOKEN_PATH =
 const EXERCISES_URL =
   'https://connect.garmin.com/web-data/exercises/Exercises.json';
 
+// Garmin limits requests per address, and Render's addresses are shared with
+// other customers, so a refusal is often over after a short wait.
+const retryWaits = [1000, 3000, 8000, 15000];
+const MAX_WAIT_MS = 20000;
+
+const withRetry = async (request) => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (err) {
+      const status = err.response?.status;
+      if (status !== 429 && !(status >= 500)) throw err;
+      const headers = err.response.headers || {};
+      const asked = Number(headers['retry-after']) * 1000 || 0;
+      console.warn(
+        `[Garmin] ${status}, try ${attempt + 1}, retry-after ${headers['retry-after']}, server ${headers.server}, cf-mitigated ${headers['cf-mitigated']}`
+      );
+      if (attempt >= retryWaits.length || asked > MAX_WAIT_MS) throw err;
+      const wait = Math.max(retryWaits[attempt], asked);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+};
+
 /** Reads the Garmin data of the person who made this API key. */
 const createClient = (apiKey) => {
   let token = null;
@@ -15,10 +39,12 @@ const createClient = (apiKey) => {
   // Garmin tokens live 24 hours, longer than any sync
   const getToken = async () => {
     if (token) return token;
-    const { data } = await axios.post(BASE_URL + TOKEN_PATH, null, {
-      headers: { Authorization: `ApiKey ${apiKey}` },
-      timeout: 30000,
-    });
+    const { data } = await withRetry(() =>
+      axios.post(BASE_URL + TOKEN_PATH, null, {
+        headers: { Authorization: `ApiKey ${apiKey}` },
+        timeout: 30000,
+      })
+    );
     token =
       typeof data === 'string' ? data.trim() : data.access_token || data.token;
     if (!token) throw new Error('Garmin sent no access token');
@@ -26,11 +52,10 @@ const createClient = (apiKey) => {
   };
 
   const get = async (path, options = {}) => {
-    const { data } = await axios.get(BASE_URL + path, {
-      ...options,
-      headers: { Authorization: `Bearer ${await getToken()}` },
-      timeout: 60000,
-    });
+    const headers = { Authorization: `Bearer ${await getToken()}` };
+    const { data } = await withRetry(() =>
+      axios.get(BASE_URL + path, { ...options, headers, timeout: 60000 })
+    );
     return data;
   };
 
@@ -38,10 +63,15 @@ const createClient = (apiKey) => {
 };
 
 /** What the user can do when Garmin gives no token. */
-const tokenProblem = (err) =>
-  [401, 403].includes(err.response?.status)
-    ? 'Garmin refused the API key. Create a new one in Garmin Connect.'
+const tokenProblem = (err) => {
+  const status = err.response?.status;
+  if ([401, 403].includes(status)) {
+    return 'Garmin refused the API key. Create a new one in Garmin Connect.';
+  }
+  return status === 429
+    ? 'Garmin is limiting requests from our server. Your key may be fine. Try again in a few minutes.'
     : 'Garmin does not answer. Try again later.';
+};
 
 // Which muscles each Garmin exercise trains (public file, no key needed)
 const getExerciseCatalogue = async () => {
@@ -49,4 +79,9 @@ const getExerciseCatalogue = async () => {
   return data.categories;
 };
 
-module.exports = { createClient, tokenProblem, getExerciseCatalogue };
+module.exports = {
+  createClient,
+  tokenProblem,
+  getExerciseCatalogue,
+  retryWaits,
+};
