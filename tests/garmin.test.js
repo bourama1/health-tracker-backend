@@ -158,6 +158,7 @@ test('each user syncs with their own key, which stays secret', async () => {
     google_fit: true,
     google_fit_food: false,
     garmin: true,
+    nutrition_profile: null,
   });
   expect(await storedKey()).not.toContain('my-key');
 
@@ -252,12 +253,14 @@ test('sources can be turned off one by one', async () => {
     google_fit: false,
     google_fit_food: false,
     garmin: true,
+    nutrition_profile: null,
   });
   expect(await change({ garmin_key: '', mfp_username: '' })).toEqual({
     mfp_username: '',
     google_fit: false,
     google_fit_food: false,
     garmin: false,
+    nutrition_profile: null,
   });
   const res = await sync();
   expect(res.status).toBe(400);
