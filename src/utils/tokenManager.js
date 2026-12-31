@@ -28,7 +28,7 @@ const saveUserTokens = async (userId, tokens, userInfo = {}) => {
     email || null,
     name || null,
     picture || null,
-    access_token,
+    access_token || null,
     refresh_token || null,
     expiry_date || null,
   ]);

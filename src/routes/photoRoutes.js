@@ -14,5 +14,6 @@ router.post(
 );
 router.get('/dates', photoController.getAllPhotoDates);
 router.get('/:date', photoController.getPhotosByDate);
+router.delete('/:date/:side', photoController.deletePhoto);
 
 module.exports = router;

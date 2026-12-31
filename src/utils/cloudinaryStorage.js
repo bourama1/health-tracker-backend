@@ -6,7 +6,7 @@ module.exports = (cloudinary, options) => ({
       (err, result) => {
         if (err) return callback(err);
         callback(null, {
-          path: result.secure_url,
+          path: `private:${result.public_id}.${result.format}`,
           size: result.bytes,
           filename: result.public_id,
         });
@@ -15,6 +15,10 @@ module.exports = (cloudinary, options) => ({
     file.stream.pipe(upload);
   },
   _removeFile(req, file, callback) {
-    cloudinary.uploader.destroy(file.filename, { invalidate: true }, callback);
+    cloudinary.uploader.destroy(
+      file.filename,
+      { type: options.type },
+      callback
+    );
   },
 });

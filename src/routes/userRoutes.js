@@ -14,13 +14,15 @@ router.use((req, res, next) =>
 // The Garmin key itself never leaves the server
 const getSettings = async (userId) => {
   const row = await db.get(
-    'SELECT mfp_username, google_fit, google_fit_food, garmin_key, nutrition_profile FROM users WHERE id = ?',
+    'SELECT mfp_username, google_fit, google_fit_food, refresh_token, garmin_key, nutrition_profile FROM users WHERE id = ?',
     [userId]
   );
+  const fitAccess = !!row?.refresh_token;
   return {
     mfp_username: row?.mfp_username || '',
-    google_fit: !!row?.google_fit,
-    google_fit_food: !!row?.google_fit_food,
+    google_fit_access: fitAccess,
+    google_fit: fitAccess && !!row.google_fit,
+    google_fit_food: fitAccess && !!row.google_fit_food,
     garmin: !!row?.garmin_key,
     nutrition_profile: JSON.parse(row?.nutrition_profile || 'null'),
   };

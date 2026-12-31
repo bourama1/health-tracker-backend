@@ -14,7 +14,7 @@ const appWith = (error) => {
         error
           ? done(error)
           : done(undefined, {
-              secure_url: `https://img/${Buffer.concat(chunks)}`,
+              format: `${Buffer.concat(chunks)}`,
               bytes: 5,
               public_id: 'p1',
             })
@@ -31,12 +31,12 @@ const appWith = (error) => {
   return { app, uploader };
 };
 
-test('streams the photo to Cloudinary and keeps its address', async () => {
+test('streams the photo to Cloudinary and keeps its name', async () => {
   const { app, uploader } = appWith();
   const res = await request(app)
     .post('/')
     .attach('front', Buffer.from('photo'), 'a.jpg');
-  expect(res.body).toMatchObject({ path: 'https://img/photo', filename: 'p1' });
+  expect(res.body).toMatchObject({ path: 'private:p1.photo', filename: 'p1' });
   expect(uploader.upload_stream.mock.calls[0][0]).toEqual({ folder: 'f' });
 });
 

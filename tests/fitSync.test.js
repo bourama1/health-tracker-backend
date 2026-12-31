@@ -226,7 +226,7 @@ describe('Google Fit food', () => {
     );
     const denied = await request(app).post('/api/fit/sync-food');
     expect(denied.status).toBe(403);
-    expect(denied.body.error).toMatch(/Log out, log in again/);
+    expect(denied.body.error).toMatch(/connect Google Fit again/);
 
     await db.run('UPDATE users SET google_fit_food = 0');
     const off = await request(app).post('/api/fit/sync-food');

@@ -42,9 +42,13 @@ const msToDate = (ms, tz = 'UTC') => {
   }
 };
 
+const RECONNECT =
+  'Google Fit is not connected. Open Connections on the web and connect it again.';
+
 const isExpired = (err) =>
   err.message.includes('invalid authentication credentials') ||
   err.message.includes('invalid_grant') ||
+  err.message.includes('no refresh token') ||
   err.status === 401;
 
 // Google Fit sleep stages
@@ -263,9 +267,7 @@ exports.syncGoogleFitSleep = async (req, res) => {
   } catch (err) {
     console.error('[FitSync] Error:', err.message);
     if (isExpired(err)) {
-      return res
-        .status(401)
-        .json({ error: 'Google session expired. Please log in again.' });
+      return res.status(401).json({ error: RECONNECT });
     }
     return res.status(500).json({ error: 'Sync failed', detail: err.message });
   }
@@ -399,14 +401,12 @@ exports.syncGoogleFitFood = async (req, res) => {
   } catch (err) {
     console.error('[FitSync] Food error:', err.message);
     if (isExpired(err)) {
-      return res
-        .status(401)
-        .json({ error: 'Google session expired. Please log in again.' });
+      return res.status(401).json({ error: RECONNECT });
     }
     if (/insufficient/i.test(err.message)) {
       return res.status(403).json({
         error:
-          'Log out, log in again and allow access to your nutrition data in Google Fit.',
+          'Open Connections on the web, connect Google Fit again and allow access to your nutrition data.',
       });
     }
     return res.status(500).json({ error: 'Could not sync food' });

@@ -126,7 +126,7 @@ const storedKey = async () =>
 beforeAll(async () => {
   await db.ready;
   await db.run(
-    "INSERT INTO users (id, email) VALUES ('test-user-id', 'a@b.c')"
+    "INSERT INTO users (id, email, refresh_token) VALUES ('test-user-id', 'a@b.c', 'fit')"
   );
   fitFile = await makeFit();
   await db.run(`INSERT INTO exercises (id, name) VALUES
@@ -155,6 +155,7 @@ test('each user syncs with their own key, which stays secret', async () => {
   const settings = (await api.get('/api/user/settings')).body;
   expect(settings).toEqual({
     mfp_username: '',
+    google_fit_access: true,
     google_fit: true,
     google_fit_food: false,
     garmin: true,
@@ -250,6 +251,7 @@ test('sources can be turned off one by one', async () => {
   await change({ mfp_username: ' eater ' });
   expect(await change({ google_fit: false })).toEqual({
     mfp_username: 'eater',
+    google_fit_access: true,
     google_fit: false,
     google_fit_food: false,
     garmin: true,
@@ -257,10 +259,17 @@ test('sources can be turned off one by one', async () => {
   });
   expect(await change({ garmin_key: '', mfp_username: '' })).toEqual({
     mfp_username: '',
+    google_fit_access: true,
     google_fit: false,
     google_fit_food: false,
     garmin: false,
     nutrition_profile: null,
+  });
+
+  await db.run('UPDATE users SET refresh_token = NULL');
+  expect(await change({ google_fit: true })).toMatchObject({
+    google_fit_access: false,
+    google_fit: false,
   });
   const res = await sync();
   expect(res.status).toBe(400);
