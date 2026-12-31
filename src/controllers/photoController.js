@@ -1,17 +1,16 @@
 const db = require('../config/db');
-const cloudinary = require('cloudinary').v2;
 const multer = require('multer');
 const cloudinaryStorage = require('../utils/cloudinaryStorage');
-
-// Configure Cloudinary
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
+const {
+  cloudinary,
+  SIDES,
+  temporaryLink,
+  removePhoto,
+} = require('../utils/privatePhotos');
 
 // Configure Multer Storage for Cloudinary
 const storage = cloudinaryStorage(cloudinary, {
+  type: 'authenticated', // no public address
   folder: 'health-tracker-photos',
   allowed_formats: ['jpg', 'png', 'jpeg'],
   transformation: [{ width: 1000, height: 1000, crop: 'limit' }],
@@ -28,62 +27,91 @@ exports.uploadMiddleware = upload.fields([
   { name: 'back', maxCount: 1 },
 ]);
 
-exports.savePhotos = (req, res) => {
+// The answer does not wait for this and does not depend on it
+const cleanUp = (paths) =>
+  Promise.all(
+    paths.map((path) =>
+      removePhoto(path).catch((err) =>
+        console.error('[Photos] A photo stayed in Cloudinary:', err.message)
+      )
+    )
+  );
+
+exports.savePhotos = async (req, res) => {
   if (!req.session.user) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
 
+  const paths = SIDES.map((side) => req.files?.[side]?.[0].path || null);
   const { date } = req.body || {};
-  if (!date) return res.status(400).json({ error: 'Date is required' });
+  if (!date) {
+    cleanUp(paths);
+    return res.status(400).json({ error: 'Date is required' });
+  }
 
-  // Extract Cloudinary URLs from the uploaded files
-  const front_path =
-    req.files && req.files['front'] ? req.files['front'][0].path : null;
-  const side_path =
-    req.files && req.files['side'] ? req.files['side'][0].path : null;
-  const back_path =
-    req.files && req.files['back'] ? req.files['back'][0].path : null;
-
-  db.get(
-    'SELECT * FROM photos WHERE user_id = ? AND date = ?',
-    [req.session.user.id, date],
-    (err, row) => {
-      if (err) return res.status(400).json({ error: err.message });
-
-      if (row) {
-        // Update existing record
-        const query = `
-        UPDATE photos
-        SET front_path = COALESCE(?, front_path),
-            side_path = COALESCE(?, side_path),
-            back_path = COALESCE(?, back_path)
-        WHERE user_id = ? AND date = ?
-      `;
-        db.run(
-          query,
-          [front_path, side_path, back_path, req.session.user.id, date],
-          function (err) {
-            if (err) return res.status(400).json({ error: err.message });
-            res.json({ message: 'Photos updated successfully' });
-          }
-        );
-      } else {
-        // Insert new record
-        const query = `
-        INSERT INTO photos (user_id, date, front_path, side_path, back_path)
-        VALUES (?, ?, ?, ?, ?)
-      `;
-        db.run(
-          query,
-          [req.session.user.id, date, front_path, side_path, back_path],
-          function (err) {
-            if (err) return res.status(400).json({ error: err.message });
-            res.json({ message: 'Photos saved successfully' });
-          }
-        );
-      }
+  const userId = req.session.user.id;
+  try {
+    const row = await db.get(
+      'SELECT * FROM photos WHERE user_id = ? AND date = ?',
+      [userId, date]
+    );
+    if (!row) {
+      await db.run(
+        `INSERT INTO photos (user_id, date, front_path, side_path, back_path)
+         VALUES (?, ?, ?, ?, ?)`,
+        [userId, date, ...paths]
+      );
+      return res.json({ message: 'Photos saved successfully' });
     }
-  );
+    await db.run(
+      `UPDATE photos
+       SET front_path = COALESCE(?, front_path),
+           side_path = COALESCE(?, side_path),
+           back_path = COALESCE(?, back_path)
+       WHERE user_id = ? AND date = ?`,
+      [...paths, userId, date]
+    );
+    cleanUp(SIDES.map((side, i) => paths[i] && row[`${side}_path`]));
+    res.json({ message: 'Photos updated successfully' });
+  } catch (err) {
+    cleanUp(paths);
+    res.status(400).json({ error: err.message });
+  }
+};
+
+exports.deletePhoto = async (req, res) => {
+  if (!req.session.user) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  const { date, side } = req.params;
+  if (!SIDES.includes(side)) {
+    return res.status(400).json({ error: 'Unknown photo' });
+  }
+  const where = [req.session.user.id, date];
+  try {
+    const row = await db.get(
+      'SELECT * FROM photos WHERE user_id = ? AND date = ?',
+      where
+    );
+    if (!row?.[`${side}_path`]) {
+      return res.status(404).json({ error: 'Photo not found' });
+    }
+    // The file goes first: if that fails, the photo stays visible to try again
+    await removePhoto(row[`${side}_path`]);
+    await db.run(
+      `UPDATE photos SET ${side}_path = NULL WHERE user_id = ? AND date = ?`,
+      where
+    );
+    await db.run(
+      `DELETE FROM photos WHERE user_id = ? AND date = ?
+       AND front_path IS NULL AND side_path IS NULL AND back_path IS NULL`,
+      where
+    );
+    res.json({ message: 'Photo deleted' });
+  } catch (err) {
+    console.error('[Photos] Delete:', err.message);
+    res.status(502).json({ error: 'Could not delete the photo' });
+  }
 };
 
 exports.getPhotosByDate = (req, res) => {
@@ -95,7 +123,12 @@ exports.getPhotosByDate = (req, res) => {
 
   db.get(query, [req.session.user.id, date], (err, row) => {
     if (err) return res.status(400).json({ error: err.message });
-    res.json(row || {});
+    if (!row) return res.json({});
+    for (const side of SIDES) {
+      row[`${side}_path`] = temporaryLink(row[`${side}_path`]);
+    }
+    // The links stop working, so nothing may keep this answer
+    res.set('Cache-Control', 'no-store').json(row);
   });
 };
 
