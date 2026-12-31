@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { scopes } = require('../config/googleConfig');
+const { loginScopes, fitScopes } = require('../config/googleConfig');
 const { google } = require('googleapis');
 const { saveUserTokens } = require('../utils/tokenManager');
 const db = require('../config/db');
@@ -27,12 +27,28 @@ router.get('/google', (req, res) => {
 
   const oauth2Client = getOAuth2Client();
   const url = oauth2Client.generateAuthUrl({
-    access_type: 'offline',
-    scope: scopes,
-    prompt: 'consent',
+    scope: loginScopes,
+    prompt: 'select_account',
     state: JSON.stringify({ platform, redirect }), // Use JSON in state to pass multiple params
   });
   res.redirect(url);
+});
+
+// Allow reading Google Fit, for the account that is logged in
+router.get('/google/fit', (req, res) => {
+  const user = req.session?.user;
+  if (!user) {
+    return res.redirect(process.env.FRONTEND_URL || 'http://localhost:3000');
+  }
+  res.redirect(
+    getOAuth2Client().generateAuthUrl({
+      access_type: 'offline',
+      scope: fitScopes,
+      prompt: 'consent',
+      login_hint: user.email,
+      state: JSON.stringify({ fit: user.id }),
+    })
+  );
 });
 
 // Google login callback
@@ -48,6 +64,9 @@ router.get('/google/callback', async (req, res) => {
     stateData = { platform: state }; // Fallback for old simple state
   }
 
+  const fitResult = (result) =>
+    res.redirect(`${frontendUrl}/?fit=${result}#/connections`);
+
   try {
     const { tokens } = await oauth2Client.getToken(code);
     oauth2Client.setCredentials(tokens);
@@ -56,12 +75,24 @@ router.get('/google/callback', async (req, res) => {
     const oauth2 = google.oauth2({ version: 'v2', auth: oauth2Client });
     const userInfo = await oauth2.userinfo.get();
 
-    // PERSIST USER AND TOKENS
-    await saveUserTokens(userInfo.data.id, tokens, {
-      email: userInfo.data.email,
-      name: userInfo.data.name,
-      picture: userInfo.data.picture,
-    });
+    if (stateData.fit) {
+      if (stateData.fit !== userInfo.data.id) return fitResult('other-account');
+      if (!/fitness\./.test(tokens.scope)) return fitResult('denied');
+      await saveUserTokens(userInfo.data.id, tokens);
+      return fitResult('connected');
+    }
+
+    // Saved tokens are only for Google Fit. A login token cannot read it, so
+    // it must not replace them.
+    await saveUserTokens(
+      userInfo.data.id,
+      {},
+      {
+        email: userInfo.data.email,
+        name: userInfo.data.name,
+        picture: userInfo.data.picture,
+      }
+    );
 
     req.session.tokens = tokens;
     req.session.user = {
@@ -85,6 +116,7 @@ router.get('/google/callback', async (req, res) => {
     res.redirect(`${frontendUrl}/?auth=success&token=${token}`);
   } catch (error) {
     console.error('Error during Google Auth callback:', error);
+    if (stateData.fit) return fitResult('denied');
     if (stateData.platform === 'mobile') {
       const mobileRedirect = getMobileRedirect(stateData);
       return res.redirect(

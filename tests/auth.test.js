@@ -57,6 +57,56 @@ test('only tokens issued to this app can log in', async () => {
   expect((await verify()).status).toBe(200);
 });
 
+describe('Google Fit access', () => {
+  const FIT = 'https://www.googleapis.com/auth/fitness.sleep.read';
+  const saved = () =>
+    db.get(
+      "SELECT name, access_token, refresh_token FROM users WHERE id = 'u1'"
+    );
+  const connect = (fit, tokens) => {
+    mockClient.getToken.mockResolvedValueOnce({ tokens });
+    return request(app)
+      .get('/api/auth/google/callback')
+      .query({ code: 'x', state: JSON.stringify({ fit }) });
+  };
+
+  test('is asked for only when connecting Fit', async () => {
+    await request(app).get('/api/auth/google');
+    const login = mockClient.generateAuthUrl.mock.lastCall[0];
+    expect(login.scope).toEqual(['openid', 'profile', 'email']);
+
+    await request(app).get('/api/auth/google/fit');
+    const fit = mockClient.generateAuthUrl.mock.lastCall[0];
+    expect(fit.scope).toContain(FIT);
+    expect(JSON.parse(fit.state)).toEqual({ fit: 'test-user-id' });
+  });
+
+  test('is saved when allowed, and survives a later login', async () => {
+    const res = await connect('u1', {
+      access_token: 'fit',
+      refresh_token: 'refresh',
+      scope: FIT,
+    });
+    expect(res.headers.location).toMatch(/\?fit=connected#\/connections$/);
+    await callback('healthtracker://');
+    expect(await saved()).toMatchObject({
+      access_token: 'fit',
+      refresh_token: 'refresh',
+    });
+  });
+
+  test('is not saved for another account or without permission', async () => {
+    const other = { access_token: 'no', refresh_token: 'no', scope: FIT };
+    expect((await connect('u2', other)).headers.location).toMatch(
+      /fit=other-account/
+    );
+    expect(
+      (await connect('u1', { ...other, scope: 'openid' })).headers.location
+    ).toMatch(/fit=denied/);
+    expect((await saved()).refresh_token).toBe('refresh');
+  });
+});
+
 test('the server refuses to start without SESSION_SECRET', () => {
   const env = { ...process.env };
   // An empty value also stops dotenv from filling it in from a local .env
